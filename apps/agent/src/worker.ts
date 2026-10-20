@@ -24,7 +24,7 @@ import { createDoveSoftProvider, doveSoftConfigFrom } from './outreach/dovesoft.
 import { outreachOptions } from './outreach/options.js'
 import { providerFrom } from '@agency/llm'
 import { startInbox } from './outreach/inbox.js'
-import { watchSmtpLogin, type MailLogin } from './outreach/mail-login.js'
+import { watchSmtpLogin, type MailLogin, type SmtpLoginWatch } from './outreach/mail-login.js'
 import { refineDraft } from './outreach/draft.js'
 import { startMorningBriefs } from './brief/scheduler.js'
 import { startSequences } from './sequences/scheduler.js'
@@ -184,8 +184,9 @@ export async function startWorker(deps: WorkerDeps): Promise<RunningWorker> {
   const senders = senderProvidersFrom(env, log)
   // Whether the mailboxes accept this worker's logins (`mail-login.ts`), on
   // the heartbeat so the dashboard can say a refused one: the outgoing login
-  // is tried at boot and every half hour until it works, and each inbox
-  // session says how it went.
+  // is tried at boot and again until it works — every five minutes while it
+  // is refused, when the sender holds email, and every half hour while the
+  // server is not reached — and each inbox session says how it went.
   let smtpLogin: MailLogin = 'unchecked'
   let imapLogin: MailLogin = 'unchecked'
   const healthInputs = (): HealthInputs => ({
@@ -200,7 +201,16 @@ export async function startWorker(deps: WorkerDeps): Promise<RunningWorker> {
 
   // `sslmode=require` spelled as the `verify-full` pg already treats it as (pgConnectionString).
   const databaseUrl = pgConnectionString(env.DATABASE_URL)
-  pool = new Pool({ connectionString: databaseUrl, max: env.DATABASE_POOL_MAX })
+  // TCP keepalive (2026-10-16): on the operator's Mac a network change can
+  // kill a socket with no reset, and a query on it then waits for an answer
+  // that never comes — the heartbeat stopped for five hours that way. With
+  // keepalive the dead socket errors, and the pool opens another.
+  pool = new Pool({
+    connectionString: databaseUrl,
+    max: env.DATABASE_POOL_MAX,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10_000,
+  })
   watchIdleConnections(pool, log)
   const db = drizzle(pool, { schema }) as unknown as AgencyDb
 
@@ -373,20 +383,24 @@ export async function startWorker(deps: WorkerDeps): Promise<RunningWorker> {
   const webOrigin = env.WEB_PUBLIC_URL ? new URL(env.WEB_PUBLIC_URL).origin : null
   const stops: Array<() => Promise<void>> = []
   const smtpProvider = senders.providers.find((p) => p.name === 'smtp')
+  let smtpWatch: SmtpLoginWatch | null = null
   if (smtpProvider && env.SMTP_HOST) {
-    const stopWatch = watchSmtpLogin(smtpProvider, {
+    const watch = watchSmtpLogin(smtpProvider, {
       host: env.SMTP_HOST,
       log,
       onState: (state) => {
         smtpLogin = state
       },
     })
-    stops.push(async () => stopWatch())
+    smtpWatch = watch
+    stops.push(async () => watch.stop())
   }
   if (senders.providers.length > 0) {
     // The required settings are named here; the optional ones — whatever a
     // later feature derives from the environment — arrive through the spread,
-    // so adding one never edits this file.
+    // so adding one never edits this file. `emailLogin` is not derived from
+    // the environment but from the running watch above (2026-10-16): while
+    // it reads the mailbox's login as refused, the sender holds email.
     stops.push(
       startSender({
         db,
@@ -395,6 +409,7 @@ export async function startWorker(deps: WorkerDeps): Promise<RunningWorker> {
         log,
         batch: env.OUTREACH_BATCH,
         intervalMs: env.OUTREACH_TICK_MS,
+        ...(smtpWatch ? { emailLogin: smtpWatch } : {}),
         ...outreachOptions(env, log),
       }),
     )

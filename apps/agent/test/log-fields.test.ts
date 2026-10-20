@@ -4,7 +4,7 @@
  * database went away — and never the message.
  */
 import { describe, expect, it } from 'vitest'
-import { DATABASE_GONE_HINT, NETWORK_HINT, faultFields } from '../src/log-fields.js'
+import { DATABASE_GONE_HINT, MAIL_LOGIN_REFUSED_HINT, NETWORK_HINT, faultFields } from '../src/log-fields.js'
 
 const withCode = (code: unknown, message = 'connect ETIMEDOUT 203.0.113.9:5432 password=hunter2') =>
   Object.assign(new Error(message), { code })
@@ -42,6 +42,24 @@ describe('faultFields', () => {
     for (const code of [42, 'two words', 'a'.repeat(41), 'user@example.com', '']) {
       expect(faultFields(withCode(code))).toEqual({ error: 'Error' })
     }
+  })
+
+  /**
+   * 2026-10-16: a mail server refusing the login is nodemailer's `EAUTH` —
+   * a thing a person fixes, not an outage the worker rides out — and the
+   * line says approved email is HELD by it, never that it failed.
+   */
+  it('says a refused mail login holds approved email, and keeps the server’s words out', () => {
+    const fields = faultFields(
+      Object.assign(new Error('Invalid login: 534-5.7.14 <https://accounts.google.com/x?plt=TOKEN> Please log in'), {
+        code: 'EAUTH',
+        responseCode: 534,
+      }),
+    )
+    expect(fields).toEqual({ error: 'Error', code: 'EAUTH', hint: MAIL_LOGIN_REFUSED_HINT })
+    expect(MAIL_LOGIN_REFUSED_HINT).toMatch(/held/)
+    expect(MAIL_LOGIN_REFUSED_HINT).not.toMatch(/fail/)
+    expect(JSON.stringify(fields)).not.toMatch(/TOKEN|accounts\.google|5\.7\.14/)
   })
 
   it('looks only a few causes deep, so a loop of causes ends', () => {

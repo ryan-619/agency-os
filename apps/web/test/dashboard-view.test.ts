@@ -314,6 +314,30 @@ describe('honestyBullets', () => {
       )
     })
 
+    /**
+     * A refused sending login holds email (2026-10-16): the worker line says
+     * "approved emails are HELD", and the bullet beside it said "It sends
+     * approved messages through the one send path".
+     */
+    it('says a live worker whose sending login was refused sends no email, and holds it', () => {
+      const d = { ...BARE, worker: true }
+      for (const outreach of ['send-and-receive', 'send-only']) {
+        for (const sms of [null, 'off', 'on'] as const) {
+          const rest = bullet(d, { ...LIVE, outreach, sms, smtpLogin: 'refused' }, 'worker-live').rest
+          expect(rest).toMatch(/^It is sending no email: the mail server refused its sending login, so approved emails are held/)
+          expect(rest).toContain('with no reason on the message')
+          expect(rest).not.toMatch(/It sends approved messages/)
+          expect(rest).toContain(outreach === 'send-only' ? 'It is not reading a mailbox.' : 'It reads the mailbox for replies.')
+          if (sms === 'on') expect(rest).toContain('Approved texts still go through DoveSoft')
+          if (sms === 'off') expect(rest).toContain('SMS is switched off in it')
+          if (sms === null) expect(rest).not.toMatch(/SMS|DoveSoft|text/)
+        }
+      }
+      for (const smtpLogin of ['unchecked', 'ok', 'unreachable', null] as const) {
+        expect(bullet(d, { ...LIVE, smtpLogin }, 'worker-live')).toEqual(bullet(d, LIVE, 'worker-live'))
+      }
+    })
+
     it('says chat is unavailable here when the worker is live but this deployment cannot reach it', () => {
       expect(bullet(BARE, LIVE_ELSEWHERE, 'worker-live').rest).toContain(
         'This deployment is not configured to reach it, so chat is not available here.',
@@ -464,7 +488,10 @@ describe('workerLine', () => {
     )
   })
 
-  it('live with a refused login: warns first, because approved email fails on it', () => {
+  it('live with a refused login: warns first, because approved email is held on it', () => {
+    // 2026-10-16: held, never failed — the worker leaves approved email where it is until the login works.
+    expect(SMTP_LOGIN_REFUSED_WORDS).toMatch(/approved emails are HELD/)
+    expect(SMTP_LOGIN_REFUSED_WORDS).not.toMatch(/fail/)
     const l = workerLine({ ...LIVE, smtpLogin: 'refused', imapLogin: 'ok' }, NOW)
     expect(l.tone).toBe('warn')
     expect(l.tail).toBe(`${SMTP_LOGIN_REFUSED_WORDS} · sending and receiving · chat on`)

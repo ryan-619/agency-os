@@ -14,7 +14,9 @@ import { fileURLToPath } from 'node:url'
 import { TEMPLATE_CHANNELS, type SendFacts, type SendRefusalCode } from '@agency/core'
 import { decideGathered } from '@agency/db/queries'
 import { describe, expect, it } from 'vitest'
+import { wordDiff } from '../src/lib/word-diff'
 import {
+  POLISH_NOTE, polishLine, polishSummary,
   ANSWER_EVIDENCE_NOTE, APPROVE_DOES_NOT_SEND, DEFERRED_CODES, EMAIL_APPROVED, EVIDENCE_LINES_SHOWN, MISSING_EVIDENCE_NOTE,
   LINKEDIN_APPROVED, LINKEDIN_APPROVE_FOOTNOTE, NO_WORKER_FOOTNOTE, OTHER_CAMPAIGN_NOTE, STALE_EVIDENCE_NOTE,
   addressedByLabel, addressedByOf, approvability, approveBlock, approveFootnote, approvedMessage, campaignToCheck,
@@ -877,5 +879,49 @@ describe('editing a draft on /approvals', async () => {
     const card = readFileSync(fileURLToPath(new URL('../src/components/outreach/drafts.tsx', import.meta.url)), 'utf8')
     expect(card).toMatch(/expectedSubject: before\.subject/)
     expect(card).toMatch(/editing: editing\[d\.id\] !== undefined/)
+  })
+})
+
+/**
+ * 0031: the marker under an opener the assistant reworded, and the line above its diff. It never says
+ * the change was checked or verified, and never that the words go out — approving is not sending.
+ */
+describe('what the assistant changed in an opener', () => {
+  const polish = { templateBody: 'Hi,\n\nYour homepage sends no policy.', polishedBody: 'Hi,\n\nYour site sends no policy at all.' }
+
+  it('says it was reworded, and that it was edited since once the words on the card differ', () => {
+    expect(polishLine(polish, polish.polishedBody)).toEqual({
+      editedSince: false,
+      label: 'The assistant reworded this opener from the template.',
+      toggle: 'Show what changed',
+    })
+    expect(polishLine(polish, 'Hi,\n\nA person’s own words.')).toEqual({
+      editedSince: true,
+      label: 'The assistant reworded this opener from the template, and it has been edited since.',
+      toggle: 'Show what differs from the template',
+    })
+    expect(polishLine(polish, null).editedSince).toBe(true)
+  })
+
+  it('counts the words, through the real diff', () => {
+    // Word-level: "policy." became "policy" and "all.", so the full stop costs a word each side.
+    expect(polishSummary(wordDiff(polish.templateBody, polish.polishedBody))).toBe('4 words added and 2 removed')
+    expect(polishSummary(wordDiff('one two', 'one three'))).toBe('1 word added and 1 removed')
+    expect(polishSummary(wordDiff(polish.templateBody, polish.templateBody.replace('\n\n', '\n')))).toBe('Only the spacing differs')
+    expect(polishSummary(wordDiff(polish.templateBody, polish.templateBody))).toBe('It reads exactly as the template again')
+    const long = (p: string) => Array.from({ length: 1001 }, (_, i) => `${p}${i}`).join(' ')
+    expect(polishSummary(wordDiff(long('a'), long('b')))).toBe('Too long to compare word by word — the changed stretch is shown whole')
+  })
+
+  it('claims no check, no verification and no send', () => {
+    const words = [
+      POLISH_NOTE,
+      polishLine(polish, polish.polishedBody).label,
+      polishLine(polish, 'x').label,
+      polishLine(polish, 'x').toggle,
+      polishLine(polish, polish.polishedBody).toggle,
+    ]
+    for (const w of words) expect(w).not.toMatch(/\b(?:sent|send|goes out|checked|verified)\b/i)
+    expect(POLISH_NOTE).not.toMatch(/evidence below/)
   })
 })

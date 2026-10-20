@@ -1,6 +1,8 @@
 /**
  * Settings → Assistant (0020): the agency's playbook, which the AI reads on
- * every turn, and the morning brief, which the worker starts once a day.
+ * every turn, and the morning brief, which the worker starts once a day —
+ * and, since 0030, each person's own memories, which the AI reads at the
+ * start of that person's turns (below).
  *
  * One row per org (`assistant_settings_one_per_org`), written by upsert, so a
  * page that never saved anything reads the defaults and the first save makes
@@ -8,7 +10,10 @@
  * settings, never the playbook's words.
  */
 import { and, desc, eq, isNotNull, isNull, lt, or, sql } from 'drizzle-orm'
-import { briefDue, localDateIn, localWallClock, WALL_CLOCK } from '@agency/core'
+import {
+  MEMORY_PER_PERSON_MAX, briefDue, localDateIn, localWallClock, memoryTextProblem, normaliseMemoryText, WALL_CLOCK,
+  type MemoryLine, type MemoryProblem,
+} from '@agency/core'
 import * as schema from './schema.js'
 import type { AgencyDb } from './repository.js'
 import { appendAudit } from './approvals.js'
@@ -354,4 +359,165 @@ export async function latestBrief(db: AgencyDb, orgId: string): Promise<LatestBr
       ? (row.detail as { date: string }).date
       : null
   return { chatSessionId: row.chatSessionId, userId: row.userId, startedAt: row.startedAt, date }
+}
+
+// ---------------------------------------------------------------------------
+// What a person asked the assistant to remember (0030)
+// ---------------------------------------------------------------------------
+
+/** Where a memory came from: their own words in a chat, quoted by `remember`, or typed on the page. */
+export type MemorySource = 'chat' | 'settings'
+
+export interface MemoryRow {
+  readonly id: string
+  readonly text: string
+  readonly source: MemorySource
+  readonly createdAt: Date
+}
+
+/** The person's own memories, oldest first: what the page lists and `delete_memory` reads. */
+export async function memoriesOf(db: AgencyDb, orgId: string, userId: string): Promise<MemoryRow[]> {
+  const rows = await db
+    .select({
+      id: schema.assistantMemories.id,
+      text: schema.assistantMemories.text,
+      source: schema.assistantMemories.source,
+      createdAt: schema.assistantMemories.createdAt,
+    })
+    .from(schema.assistantMemories)
+    .where(and(eq(schema.assistantMemories.orgId, orgId), eq(schema.assistantMemories.userId, userId)))
+    .orderBy(schema.assistantMemories.createdAt, schema.assistantMemories.id)
+  return rows.map((r) => ({ ...r, source: r.source === 'chat' ? 'chat' : 'settings' }))
+}
+
+/**
+ * What the worker reads at the start of each of this person's turns: the
+ * words and the UTC day each was saved, oldest first — one indexed query.
+ * Only `runtime/session.ts` asks (a test holds it so): nothing that sends,
+ * drafts or suggests ever reads a memory.
+ */
+export async function memoriesForTurn(db: AgencyDb, orgId: string, userId: string): Promise<MemoryLine[]> {
+  return (await memoriesOf(db, orgId, userId)).map((m) => ({ text: m.text, savedOn: m.createdAt.toISOString().slice(0, 10) }))
+}
+
+export type MemorySaveResult =
+  | { readonly ok: true; readonly id: string; readonly alreadySaved: boolean; readonly text: string }
+  | { readonly ok: false; readonly reason: MemoryProblem['code'] | 'too_many'; readonly message: string }
+
+/**
+ * Save one memory for one person: normalised, refused with a sentence by
+ * core's `memoryTextProblem`, kept once per wording whatever its case, and
+ * at most `MEMORY_PER_PERSON_MAX` a person. The look for the same wording and
+ * the count are read inside the transaction, under a lock on the PERSON, so
+ * two saves at once cannot both pass the cap (the free check's lesson); the
+ * unique index is the backstop. Audited `assistant.memory_saved` in the same
+ * transaction — its id, its length and where it came from, never its words.
+ */
+export async function memorySave(
+  db: AgencyDb,
+  args: {
+    readonly orgId: string
+    readonly userId: string
+    readonly text: string
+    readonly source: MemorySource
+    /** A users.id, or 'agent' when chat saved it. */
+    readonly actor: string
+  },
+): Promise<MemorySaveResult> {
+  const text = normaliseMemoryText(args.text)
+  const problem = memoryTextProblem(text)
+  if (problem) return { ok: false, reason: problem.code, message: problem.message }
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('assistant.memory'), hashtext(${args.userId}))`)
+    const mine = and(eq(schema.assistantMemories.orgId, args.orgId), eq(schema.assistantMemories.userId, args.userId))
+    const [same] = await tx
+      .select({ id: schema.assistantMemories.id, text: schema.assistantMemories.text })
+      .from(schema.assistantMemories)
+      .where(and(mine, sql`lower(${schema.assistantMemories.text}) = lower(${text})`))
+      .limit(1)
+    if (same) return { ok: true as const, id: same.id, alreadySaved: true, text: same.text }
+    const [count] = await tx
+      .select({ n: sql<number>`count(*)::int` })
+      .from(schema.assistantMemories)
+      .where(mine)
+    if ((count?.n ?? 0) >= MEMORY_PER_PERSON_MAX) {
+      return {
+        ok: false as const,
+        reason: 'too_many' as const,
+        message:
+          `You keep ${MEMORY_PER_PERSON_MAX} memories already, the most there is room for. Delete one on Settings → ` +
+          'Assistant (or ask the assistant to forget one) before saving another.',
+      }
+    }
+    const [row] = await tx
+      .insert(schema.assistantMemories)
+      .values({ orgId: args.orgId, userId: args.userId, text, source: args.source })
+      .returning({ id: schema.assistantMemories.id })
+    const id = row!.id
+    await appendAudit(tx as unknown as AgencyDb, {
+      orgId: args.orgId,
+      actor: args.actor,
+      action: 'assistant.memory_saved',
+      // The memory's person: still a teammate after the row is deleted.
+      subjectType: 'user',
+      subjectId: args.userId,
+      // Never the words: a memory may name a person, and the log holds ids and counts.
+      detail: { memoryId: id, chars: [...text].length, source: args.source },
+    })
+    return { ok: true as const, id, alreadySaved: false, text }
+  })
+}
+
+export type MemoryDeleteResult =
+  | { readonly ok: true; readonly id: string }
+  | { readonly ok: false; readonly reason: 'not_found'; readonly message: string }
+
+/**
+ * Delete one of a person's memories, by id, only while its words are still
+ * the ones the deleter read (`expectedText`) — so a person never deletes a
+ * row they did not see, and another person's id, a row already gone and a
+ * row whose words differ all match nothing. One statement and its audit row,
+ * `assistant.memory_deleted`, in one transaction.
+ */
+export async function memoryDelete(
+  db: AgencyDb,
+  args: {
+    readonly orgId: string
+    readonly userId: string
+    readonly id: string
+    readonly expectedText: string
+    readonly actor: string
+    /** Where it was deleted from. */
+    readonly via: MemorySource
+  },
+): Promise<MemoryDeleteResult> {
+  return db.transaction(async (tx) => {
+    const [gone] = await tx
+      .delete(schema.assistantMemories)
+      .where(
+        and(
+          eq(schema.assistantMemories.id, args.id),
+          eq(schema.assistantMemories.orgId, args.orgId),
+          eq(schema.assistantMemories.userId, args.userId),
+          eq(schema.assistantMemories.text, args.expectedText),
+        ),
+      )
+      .returning({ id: schema.assistantMemories.id, text: schema.assistantMemories.text })
+    if (!gone) {
+      return {
+        ok: false as const,
+        reason: 'not_found' as const,
+        message: 'No memory of yours reads that any more — it may have been deleted or replaced. Reload the page.',
+      }
+    }
+    await appendAudit(tx as unknown as AgencyDb, {
+      orgId: args.orgId,
+      actor: args.actor,
+      action: 'assistant.memory_deleted',
+      subjectType: 'user',
+      subjectId: args.userId,
+      detail: { memoryId: gone.id, chars: [...gone.text].length, via: args.via },
+    })
+    return { ok: true as const, id: gone.id }
+  })
 }

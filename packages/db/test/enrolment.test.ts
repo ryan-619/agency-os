@@ -231,42 +231,90 @@ describe('enrolling a campaign', () => {
 
   /**
    * The worker's model polishes an opener (`refine`, from the agent's tool):
-   * once per company, its words stored for every person there, and never on
-   * a dry run. A refiner that throws or answers blank leaves the template.
+   * once per company, its BODY stored for every person there under the
+   * template's subject, with the template kept beside each draft
+   * (`draft_originals`, 0031), and never on a dry run. A refiner that
+   * throws, answers blank, answers the template, or answers words that
+   * cannot be stored leaves the template, and no original.
    */
-  it('stores the refined opener, asking the refiner once per company and never on a dry run', async () => {
+  const originals = () => db.select().from(schema.draftOriginals)
+
+  it('stores the refined body under the template’s subject, with the template beside it, once per company', async () => {
     await scan()
     await contact()
     await contact({ email: 'sam@rentman.io' })
-    const asked: string[] = []
+    const asked: Array<{ subject: string; body: string }> = []
     const refine = async (d: { subject: string; body: string; quoted: readonly string[] }) => {
-      asked.push(d.body)
+      asked.push({ subject: d.subject, body: d.body })
       return { ...d, subject: `Polished: ${d.subject}`, body: `${d.body}\n\nPolished.` }
     }
 
-    ok(await enrol({ dryRun: true, refine }))
+    const dry = ok(await enrol({ dryRun: true, refine }))
     expect(asked).toEqual([])
+    expect(dry.polished).toBe(0)
+    expect(await originals()).toEqual([])
 
     const r = ok(await enrol({ refine }))
     expect(r.queued).toHaveLength(2)
+    expect(r.polished).toBe(2)
     expect(asked).toHaveLength(1)
     const rows = await outbound()
-    expect(rows.map((t) => t.subject)).toEqual([expect.stringMatching(/^Polished: /), expect.stringMatching(/^Polished: /)])
-    for (const row of rows) expect(row.body).toBe(`${asked[0]}\n\nPolished.`)
+    // The refiner's subject is never taken: `refineDraft` only changes the body.
+    expect(rows.map((t) => t.subject)).toEqual([asked[0]!.subject, asked[0]!.subject])
+    for (const row of rows) expect(row.body).toBe(`${asked[0]!.body}\n\nPolished.`)
+    const kept = await originals()
+    expect(kept.map((o) => o.touchId).sort()).toEqual(rows.map((t) => t.id).sort())
+    for (const o of kept) {
+      expect(o.orgId).toBe(orgId)
+      expect(o.templateBody).toBe(asked[0]!.body)
+      expect(o.polishedBody).toBe(rows.find((t) => t.id === o.touchId)!.body)
+    }
   })
 
-  it('keeps the template when the refiner throws or answers blank', async () => {
+  it.each([
+    ['throws', async () => { throw new Error('the model is down') }],
+    ['answers blank', async (d: { subject: string; body: string; quoted: readonly string[] }) => ({ ...d, body: '   ' })],
+    ['answers the template unchanged', async (d: { subject: string; body: string; quoted: readonly string[] }) => ({ ...d })],
+    ['answers past DRAFT_BODY_MAX', async (d: { subject: string; body: string; quoted: readonly string[] }) => ({ ...d, body: 'x'.repeat(4001) })],
+    // Review, 2026-10-16: a NUL in a model's answer failed the touches INSERT, and enrolment with it.
+    ['answers with a U+0000', async (d: { subject: string; body: string; quoted: readonly string[] }) => ({ ...d, body: `${d.body}\u0000` })],
+  ])('keeps the template, with no original, when the refiner %s', async (_why, refine) => {
     await scan()
     await contact()
-    ok(await enrol({ refine: async () => { throw new Error('the model is down') } }))
-    const [thrown] = await outbound()
-    expect(thrown!.subject).toContain('Rentman')
-    expect(thrown!.body).toContain('Northwind Security')
+    const r = ok(await enrol({ refine }))
+    expect(r.queued).toHaveLength(1)
+    expect(r.polished).toBe(0)
+    const [row] = await outbound()
+    expect(row!.subject).toContain('Rentman')
+    expect(row!.body).toContain('Northwind Security')
+    expect(row!.body).not.toContain('\u0000')
+    expect(await originals()).toEqual([])
+  })
 
-    await db.delete(schema.touches)
-    ok(await enrol({ refine: async (d) => ({ ...d, body: '   ' }) }))
-    const [blank] = await outbound()
-    expect(blank!.body).toBe(thrown!.body)
+  // Review, 2026-10-16: the tool refuses an auto-send campaign before it calls, but enrolment reads the
+  // campaign again — an owner switching auto-send on in between had model words queued, sent unread.
+  it('never asks the refiner when the drafts would be stored queued', async () => {
+    const auto = await campaign({ name: 'Auto', autoSend: true })
+    await scan()
+    await contact()
+    let asked = 0
+    const r = ok(await enrol({ campaignId: auto, refine: async (d) => { asked += 1; return { ...d, body: `${d.body} Polished.` } } }))
+    expect(r.status).toBe('queued')
+    expect(r.polished).toBe(0)
+    expect(asked).toBe(0)
+    const [row] = await outbound()
+    expect(row!.status).toBe('queued')
+    expect(row!.body).not.toContain('Polished.')
+    expect(await originals()).toEqual([])
+  })
+
+  it('writes a polished draft and its original together or not at all', async () => {
+    await scan()
+    await contact()
+    // A database without 0031's table: the original's INSERT fails, and the draft rolls back with it.
+    await test.driver.select('DROP TABLE draft_originals')
+    await expect(enrol({ refine: async (d) => ({ ...d, body: `${d.body} Polished.` }) })).rejects.toThrow()
+    expect(await outbound()).toEqual([])
   })
 
   it('queues under auto-send, and never writes approved', async () => {

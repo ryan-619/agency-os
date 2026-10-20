@@ -17,7 +17,7 @@ import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { ALLOWED_AGENT_KEYS, buildAgents } from '../src/runtime/agents.js'
-import { PLAYBOOK_HEADER, TRUE_DATA_SECTION } from '../src/runtime/options.js'
+import { MEMORIES_UNREAD, MEMORY_HEADER, PLAYBOOK_HEADER, TRUE_DATA_SECTION } from '../src/runtime/options.js'
 import type { AgentDefRow } from '@agency/db'
 
 const silent = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }
@@ -136,6 +136,31 @@ describe('what it builds', () => {
 
   it('leaves a disabled definition out', () => {
     expect(buildAgents([row({ enabled: false })], silent).agents).toEqual({})
+  })
+
+  /**
+   * Operator memory (0030): a helper works for the person whose chat it is,
+   * so it reads their memories too — after the data rule and the playbook,
+   * last of all, under the main agent's header.
+   */
+  it('ends every helper’s prompt with the data rule, then the playbook, then the person’s memories', () => {
+    const memories = [{ text: 'I prefer short emails', savedOn: '2026-10-16' }]
+    const { agents } = buildAgents([row()], silent, 'We secure B2B SaaS apps.', memories)
+    expect(agents['qualifier']!.prompt).toBe(
+      `You qualify companies from what their public pages actually show.\n\n${TRUE_DATA_SECTION}\n\n` +
+        `${PLAYBOOK_HEADER}\nWe secure B2B SaaS apps.\n\n${MEMORY_HEADER}\n- “I prefer short emails” (saved 2026-10-16)`,
+    )
+    // No playbook: the data rule, then the memories.
+    expect(buildAgents([row()], silent, '', memories).agents['qualifier']!.prompt).toBe(
+      `You qualify companies from what their public pages actually show.\n\n${TRUE_DATA_SECTION}\n\n` +
+        `${MEMORY_HEADER}\n- “I prefer short emails” (saved 2026-10-16)`,
+    )
+    // A read that failed says so to the helper as well.
+    expect(buildAgents([row()], silent, '', null).agents['qualifier']!.prompt.endsWith(MEMORIES_UNREAD)).toBe(true)
+    // None saved: exactly what it was.
+    expect(buildAgents([row()], silent, '', []).agents['qualifier']!.prompt).toBe(
+      `You qualify companies from what their public pages actually show.\n\n${TRUE_DATA_SECTION}`,
+    )
   })
 
   it('gives every helper the playbook under the main agent’s header, after its own prompt and the data rule', () => {

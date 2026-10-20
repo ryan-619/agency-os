@@ -106,7 +106,13 @@ export async function acquireWorkerLock(opts: LockOptions): Promise<WorkerLock> 
   const retryMs = opts.retryMs ?? 2000
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
 
-  const client = new Client({ connectionString: opts.connectionString })
+  // Keepalive, as the pool has (worker.ts): a socket a network change killed
+  // without a reset errors instead of holding a lock nobody can see is gone.
+  const client = new Client({
+    connectionString: opts.connectionString,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10_000,
+  })
   // Before connect(), so a failure during the handshake is handled too.
   client.on('error', () => {})
   await client.connect()

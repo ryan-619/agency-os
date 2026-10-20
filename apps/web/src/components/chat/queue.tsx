@@ -26,7 +26,7 @@ export interface QueueItem {
   readonly createdAt: string
 }
 
-type Outcome = 'approved' | 'denied' | 'expired' | 'taken'
+type Outcome = 'approved' | 'denied' | 'expired' | 'taken' | 'not_theirs'
 
 export function ApprovalQueue({
   items, canDecide,
@@ -53,6 +53,10 @@ export function ApprovalQueue({
         setSettled((s) => ({ ...s, [id]: 'taken' }))
       } else if (res.status === 410) {
         setSettled((s) => ({ ...s, [id]: 'expired' }))
+      } else if (res.status === 403) {
+        // A card only the person whose chat asked may decide (0030). The page lists only
+        // this person's, so this is a card that changed hands — never shown as a failure.
+        setSettled((s) => ({ ...s, [id]: 'not_theirs' }))
       }
     } finally {
       setBusy(null)
@@ -113,5 +117,7 @@ function describe(outcome: Outcome): string {
       return 'This expired before anyone decided. Nothing was done.'
     case 'taken':
       return 'Someone else decided this first.'
+    case 'not_theirs':
+      return 'Only the person whose chat asked can decide this. Nothing was done.'
   }
 }

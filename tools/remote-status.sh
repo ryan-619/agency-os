@@ -173,6 +173,16 @@ const { Client } = require("pg");
   console.log("  0025 table: night_searches" +
     (t25.rows[0].present ? " <- 0025 is applied" : " MISSING   <- 0025 is NOT applied, do not deploy"));
 
+  // 0030: what a person asked the assistant to remember. Settings → Assistant and chat read it.
+  const t30 = await c.query("select to_regclass($1) is not null as present", ["assistant_memories"]);
+  console.log("  0030 table: assistant_memories" +
+    (t30.rows[0].present ? " <- 0030 is applied" : " MISSING   <- 0030 is NOT applied, do not deploy"));
+
+  // 0031: the template an enrolment opener was polished from. /approvals reads it.
+  const t31 = await c.query("select to_regclass($1) is not null as present", ["draft_originals"]);
+  console.log("  0031 table: draft_originals" +
+    (t31.rows[0].present ? " <- 0031 is applied" : " MISSING   <- 0031 is NOT applied, do not deploy"));
+
   // A count and an age, like the users count below: never a row. /api/health
   // already publishes the same age as worker.ageSeconds.
   if (t18.rows.find(r => r.t === "worker_heartbeats" && r.present)) {

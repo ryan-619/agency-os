@@ -16,10 +16,10 @@
 import { randomUUID } from 'node:crypto'
 import { and, eq, isNull } from 'drizzle-orm'
 import type { McpServerConfig, Options } from '@anthropic-ai/claude-agent-sdk'
-import { parseIcpDefinition, type ChatEventBody, type Draft, type Principal } from '@agency/core'
+import { parseIcpDefinition, type ChatEventBody, type Draft, type MemoryLine, type Principal } from '@agency/core'
 import {
   activeIcpProfile, appendAudit, connectorFailuresSince, connectorsClearFailure, connectorsRecordFailure,
-  enabledAgentDefs, ensureApproval, expireApproval, readApproval, readPlaybook, schema,
+  enabledAgentDefs, ensureApproval, expireApproval, memoriesForTurn, readApproval, readPlaybook, schema,
   type AgencyDb, type ApprovalRow, type ConnectorFailure,
 } from '@agency/db'
 import type { OpsContext, PageSpeedClient, PlacesClient, ToolContext } from '@agency/tools'
@@ -228,7 +228,7 @@ export async function buildTurnRuntime(
    * Both builders SKIP a row they cannot use rather than throwing: one broken
    * connector must not take the whole chat down.
    */
-  const [connectors, agentRows, playbook, troubled] = await Promise.all([
+  const [connectors, agentRows, playbook, troubled, memories] = await Promise.all([
     buildMcpServers(deps.db, args.orgId, deps.secretsKey, deps.log),
     enabledAgentDefs(deps.db, args.orgId),
     // The agency's own words (Settings → Assistant), read fresh like the
@@ -250,8 +250,18 @@ export async function buildTurnRuntime(
         return []
       },
     ),
+    // What the person whose chat this is asked to be remembered (0030) —
+    // theirs, by the principal's id, never anybody else's. A read that fails
+    // costs the turn its memories, never the turn, and the prompt then says
+    // they could not be read rather than that there are none.
+    memoriesForTurn(deps.db, args.orgId, args.principal.id).catch((err: unknown): MemoryLine[] | null => {
+      deps.log.warn('could not read the person’s saved memories; this turn runs without them', {
+        error: err instanceof Error ? err.name : 'UnknownError',
+      })
+      return null
+    }),
   ])
-  const subagents = buildAgents(agentRows, deps.log, playbook)
+  const subagents = buildAgents(agentRows, deps.log, playbook, memories)
   if (Object.keys(connectors.servers).length > 0 || Object.keys(subagents.agents).length > 0) {
     deps.log.info('runtime assembled from the database', {
       // Names and transports only. A connector URL can carry a token in a
@@ -406,6 +416,8 @@ export async function buildTurnRuntime(
       // The connectors that refused a call in the last day, by name and kind
       // only — never the server's words (2026-10-13).
       troubled,
+      // The person's own memories, last of all (0030); null says the read failed.
+      memories,
     ),
     cwd: deps.cwd,
     abortController: abort,

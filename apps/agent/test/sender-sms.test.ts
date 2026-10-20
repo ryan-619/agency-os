@@ -171,6 +171,54 @@ describe('the sender tick with DoveSoft', () => {
   })
 
   /**
+   * 2026-10-16: a refused mailbox login holds EMAIL and only email — a text
+   * goes through DoveSoft, whose login is not the mailbox's.
+   */
+  it('holds email while the mailbox login is refused, and still sends the SMS', async () => {
+    const mail = await approvedEmail()
+    const text = await approvedSms()
+    const ds = dovesoft()
+    const box = mailbox()
+    const emailLogin = { state: () => 'refused' as const, refusedAtSend: () => {} }
+    const s = await runSenderTick({ db, provider: [box, ds.provider], log: silent, batch: 20, now: () => NOON_IST, emailLogin })
+    expect(s).toMatchObject({ picked: 1, sent: 1, held: 1 })
+    expect(box.sent).toEqual([])
+    expect(ds.calls).toHaveLength(1)
+    expect((await reread(text.id)).status).toBe('sent')
+    expect(await reread(mail.id)).toEqual(mail)
+  })
+
+  it('a mailbox login refused at a send stops email for the tick, and the SMS behind it still goes', async () => {
+    const mail = await approvedEmail()
+    await db.update(schema.touches).set({ createdAt: new Date(NOON_IST.getTime() - 60_000) }).where(eq(schema.touches.id, mail.id))
+    const text = await approvedSms()
+    const ds = dovesoft()
+    let attempts = 0
+    const refusing: MessageProvider = {
+      name: 'smtp',
+      channels: ['email'],
+      loginRefused: (err) => (err as { code?: unknown }).code === 'EAUTH',
+      async send() {
+        attempts += 1
+        throw Object.assign(new Error('Invalid login: 535-5.7.8 Username and Password not accepted'), {
+          code: 'EAUTH', responseCode: 535,
+        })
+      },
+    }
+    let heard = 0
+    const s = await runSenderTick({
+      db, provider: [refusing, ds.provider], log: silent, batch: 20, now: () => NOON_IST,
+      emailLogin: { state: () => 'ok', refusedAtSend: () => { heard += 1 } },
+    })
+    expect(attempts).toBe(1)
+    expect(heard).toBe(1)
+    expect(s).toMatchObject({ picked: 2, sent: 1, failed: 0, held: 1 })
+    expect((await reread(mail.id)).status).toBe('approved')
+    expect((await reread(text.id)).status).toBe('sent')
+    expect(ds.calls).toHaveLength(1)
+  })
+
+  /**
    * Review round 5, findings [1], [2] and [3]. A promotional SMS to an Indian number read in New
    * York in December may go only from 10:00 to 10:30 there (15:00–15:30 UTC), where TRAI's band and
    * the recipient's own 10:00–21:00 meet. The tick put every quiet-hours deferral back an hour later,

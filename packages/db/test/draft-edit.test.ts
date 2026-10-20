@@ -94,6 +94,18 @@ describe('editing a draft’s words', () => {
     expect(JSON.stringify(a?.detail)).not.toContain('shorter words')
   })
 
+  // 0031: an opener the assistant reworded keeps its template beside it through a person's edit, and
+  // through chat's `edit_draft` — the card then says it has been edited since, and nothing wipes the mark.
+  it('leaves a polished draft’s template where it was, so the card can say it was edited since', async () => {
+    const t = await draft()
+    await db.insert(schema.draftOriginals).values({ orgId, touchId: t.id, templateBody: 'Hi, the template.', polishedBody: t.body! })
+    const r = await editDraft(db, { orgId, touchId: t.id, editedBy: userId, body: 'A person’s own words.', expected: { subject: t.subject, body: t.body } })
+    expect(r.ok).toBe(true)
+    const [kept] = await db.select().from(schema.draftOriginals).where(eq(schema.draftOriginals.touchId, t.id))
+    expect(kept).toMatchObject({ templateBody: 'Hi, the template.', polishedBody: t.body! })
+    expect((await row(t.id)).body).not.toBe(kept!.polishedBody)
+  })
+
   it('sends an approved email back for approval, keeping who it was addressed to', async () => {
     const t = await draft()
     expect(await approveDraft(db, { orgId, touchId: t.id, contactId, campaignId: emailCampaign, approvedBy: userId })).toMatchObject({ ok: true })

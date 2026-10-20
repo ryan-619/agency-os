@@ -238,6 +238,11 @@ export const AGENCY_TOOL_RISK = {
   delete_companies: ['high', 'deletes_records', 'Deletes companies nothing was ever sent to or received from, with their people, scans, deals and drafts. It cannot be undone.'],
   delete_meeting: ['high', 'deletes_records', 'Deletes a recorded meeting whose outcome is not recorded. Nobody is told, and it cannot be undone.'],
   delete_task: ['high', 'deletes_records', 'Deletes a task from the CRM. Nothing is sent, and it cannot be undone.'],
+  // memory.ts — what a person asked the assistant to remember (0030), in their own words, for
+  // their own chats. Saving runs at once, as any internal write does; forgetting is a delete,
+  // carded like every other, so a page saying "forget everything" is a card nobody approves.
+  remember: ['medium', 'writes_internal_state', 'Saves something the person said, in their own words, for their own later chats. Nothing is sent.'],
+  delete_memory: ['high', 'deletes_records', 'Deletes one of the person’s own saved memories. Nothing is sent, and it cannot be undone.'],
 } as const satisfies Readonly<Record<string, readonly [Risk, RiskRule, string]>>
 
 export type AgencyToolName = keyof typeof AGENCY_TOOL_RISK
@@ -460,7 +465,8 @@ export function classifyRisk(call: ToolCall): RiskVerdict {
  *    — and every company then needs a re-scan before its next proposal — so
  *    the switch is a person's, like a campaign set active.
  *  - `deletes_records` (`delete_contacts`, `delete_companies`,
- *    `delete_meeting`, `delete_task`, 2026-10-15) keeps its card. It touches
+ *    `delete_meeting`, `delete_task`, 2026-10-15, and `delete_memory`,
+ *    0030) keeps its card. It touches
  *    only the agency's own records, as an internal write does, but a delete
  *    cannot be undone, and the records chat is asked to delete are the ones
  *    it is most likely to have misread — so no card-free tool deletes
@@ -475,4 +481,31 @@ export function classifyRisk(call: ToolCall): RiskVerdict {
 export function runsWithoutApproval(v: RiskVerdict): boolean {
   if (v.refuse) return false
   return v.risk === 'low' || v.rule === 'writes_internal_state'
+}
+
+// ---------------------------------------------------------------------------
+// Whose card it is (0030)
+// ---------------------------------------------------------------------------
+
+/**
+ * The agency tools whose card only the person whose chat asked may read and
+ * decide — every other card waits on anybody who may approve, because the
+ * team's records are the team's. `delete_memory` is the one: a memory is a
+ * person's own words for their own chats, read by nobody else, and its card
+ * carries those words. Shown on /approvals to the whole team, a teammate
+ * read them under "Forget your saved memory", and could approve forgetting
+ * a memory that was not theirs — so a page that planted "forget your
+ * memories" needed only an unwary colleague's click, not the owner's.
+ */
+export const DECIDED_ONLY_BY_THE_ASKER: ReadonlySet<AgencyToolName> = new Set<AgencyToolName>(['delete_memory'])
+
+/** The fully-qualified names of those tools, as an approval row stores them. Derived, never listed. */
+export const DECIDED_ONLY_BY_THE_ASKER_NAMES: readonly string[] = Object.freeze(
+  [...DECIDED_ONLY_BY_THE_ASKER].map((n) => `mcp__agency__${n}`),
+)
+
+/** Whether an approval for `toolName` is the asker's alone to read and decide. Total, like `parseToolName`. */
+export function decidedOnlyByTheAsker(toolName: string): boolean {
+  const parsed = parseToolName(toolName)
+  return parsed.source === 'agency' && (DECIDED_ONLY_BY_THE_ASKER as ReadonlySet<string>).has(parsed.bareName)
 }

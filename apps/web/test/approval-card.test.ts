@@ -3,8 +3,12 @@
  * and every key as a fact — nothing dropped, so the reading never says less
  * than the JSON beside it.
  */
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { describeApproval, wordFor } from '../src/lib/approval-card'
+
+const source = (path: string): string => readFileSync(fileURLToPath(new URL(path, import.meta.url)), 'utf8')
 
 describe('describeApproval', () => {
   it('reads an email draft as a message to a company, with the rest as facts', () => {
@@ -97,6 +101,11 @@ describe('describeApproval', () => {
     expect(describeApproval('mcp__agency__delete_task', { taskId: 't1', title: 'Call Alex Chen', why: 'x' }).title).toBe(
       'Delete the task “Call Alex Chen” — it cannot be undone',
     )
+    // Operator memory (0030): the person forgets one of their own, and the card quotes it.
+    const memory = describeApproval('mcp__agency__delete_memory', { text: 'I prefer short emails' })
+    expect(memory.title).toBe('Forget your saved memory “I prefer short emails” — it cannot be undone')
+    expect(memory.facts).toEqual([{ label: 'Words', value: 'I prefer short emails' }])
+    expect(describeApproval('delete_memory', {}).title).toBe('Forget your saved memory — it cannot be undone')
   })
 
   /**
@@ -142,5 +151,24 @@ describe('describeApproval', () => {
     expect(wordFor(false)).toBe('no')
     expect(wordFor(3)).toBe('3')
     expect(wordFor(['a'])).toBe('[\n  "a"\n]')
+  })
+})
+
+/**
+ * Review, 2026-10-16: "Forget your saved memory “…”" was listed on /approvals to every member, with the
+ * words, and any of them could approve it. The card is the asker's alone (`approvalIsFor`, in SQL in
+ * packages/db — `approvals.test.ts` drives it); these hold the three readers to it.
+ */
+describe('a delete_memory card is its asker’s alone', () => {
+  it('is listed on /approvals only to the person it is for, and counted so on the dashboard', () => {
+    expect(source('../src/app/approvals/page.tsx')).toMatch(/pendingApprovals\(db, user\.orgId, 100, user\.id\)/)
+    expect(source('../src/app/page.tsx')).toMatch(/status = 'pending' AND \$\{approvalIsFor\(userId\)\}\) AS approvals/)
+    expect(source('../src/app/page.tsx')).toMatch(/counts\(user\.orgId, user\.id\)/)
+  })
+
+  it('is refused at the decide route for anybody else, with a sentence', () => {
+    const route = source('../src/app/api/approvals/[id]/decide/route.ts')
+    expect(route).toMatch(/case 'not_the_asker':[\s\S]{0,300}Only the person whose chat asked can decide this[\s\S]{0,80}status: 403/)
+    expect(source('../src/components/chat/queue.tsx')).toMatch(/res\.status === 403/)
   })
 })

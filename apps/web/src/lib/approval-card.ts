@@ -68,6 +68,8 @@ const LABELS: Readonly<Record<string, string>> = {
   meetingId: 'Meeting (id)',
   taskId: 'Task (id)',
   title: 'Title',
+  // A memory's words (delete_memory, 0030) — and the words any tool names `text`.
+  text: 'Words',
 }
 
 const TITLES: Readonly<Record<string, (p: Record<string, unknown>) => string>> = {
@@ -88,6 +90,10 @@ const TITLES: Readonly<Record<string, (p: Record<string, unknown>) => string>> =
   },
   delete_meeting: (p) => `Delete a meeting${str(p.domain) && !String(p.domain).includes('@') ? ` with ${String(p.domain)}` : ''} — it cannot be undone`,
   delete_task: (p) => `Delete the task${str(p.title) ? ` “${String(p.title)}”` : ''} — it cannot be undone`,
+  // Operator memory (0030): one of the person's own, by its words. "Your" is true of every reader:
+  // the card is the asker's alone (`decidedOnlyByTheAsker`) — /approvals lists it to nobody else,
+  // and the decide route refuses anybody else's click.
+  delete_memory: (p) => `Forget your saved memory${str(p.text) ? ` “${String(p.text)}”` : ''} — it cannot be undone`,
 }
 
 /** "3 contacts", "1 contact" — of a list the model sent, or "the listed contacts" when it sent none. */

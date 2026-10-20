@@ -1,15 +1,17 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { When } from '@/components/when'
 import { toast } from '../toast/toast'
 import {
-  EDIT_BODY_MAX, EDIT_SUBJECT_MAX, EDITING_BLOCKS_APPROVAL, EVIDENCE_LINES_SHOWN, KEY_HELP, OTHER_CAMPAIGN_NOTE,
+  EDIT_BODY_MAX, EDIT_SUBJECT_MAX, EDITING_BLOCKS_APPROVAL, EVIDENCE_LINES_SHOWN, KEY_HELP, OTHER_CAMPAIGN_NOTE, POLISH_NOTE,
   addressedByLabel, approvability, approveBlock, approveFootnote, approvedMessage, approvedToast, candidateLine, checkedUnderLabel,
-  draftTitle, editNote, evidenceHeading, evidenceNote, keyAction, queueNoSenderNote, templateLine, wordsEditable,
-  type AddressedBy, type Approvability, type CandidateDecision, type CheckedUnder, type DraftEvidence,
+  draftTitle, editNote, evidenceHeading, evidenceNote, keyAction, polishLine, polishSummary, queueNoSenderNote, templateLine,
+  wordsEditable,
+  type AddressedBy, type Approvability, type CandidateDecision, type CheckedUnder, type DraftEvidence, type DraftPolish,
   type DraftTemplate,
 } from '@/lib/approval-view'
+import { wordDiff } from '@/lib/word-diff'
 import type { RecipientAddressSource } from '@/lib/address-source'
 
 /**
@@ -75,6 +77,60 @@ export interface DraftView {
   readonly evidence: DraftEvidence | null
   /** The registered template an SMS draft was rendered from (0019); absent on every other channel. */
   readonly template?: DraftTemplate | null
+  /**
+   * The template an enrolment opener was reworded from, beside the model's
+   * words (0031). Absent when the words are not a model's rewording — which
+   * is NOT a promise they are the template's: a chat draft is written whole,
+   * and a polish stored before 0031 carries no row.
+   */
+  readonly polish?: DraftPolish | null
+}
+
+/**
+ * The marker under a reworded opener, and the diff behind it (0031): the
+ * template's words struck through, the draft's underlined, each with a word
+ * a screen reader says. Computed only while open, from the words on the
+ * card now — so a save in this card shows at once, and the diff is hidden
+ * while the editor is open. Text nodes only: no HTML is built from either
+ * body. A component of its own because hooks cannot run inside the map.
+ */
+function PolishDiff({ polish, body }: { polish: DraftPolish; body: string }) {
+  const [open, setOpen] = useState(false)
+  const line = polishLine(polish, body)
+  const diff = useMemo(() => (open ? wordDiff(polish.templateBody, body) : null), [open, polish.templateBody, body])
+  return (
+    <div style={{ margin: '-4px 0 10px' }}>
+      <p className="hint" style={{ margin: 0 }}>
+        {line.label}{' '}
+        <button type="button" className="linkish" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+          {open ? 'Hide it' : line.toggle}
+        </button>
+      </p>
+      {diff ? (
+        <>
+          <p className="hint" style={{ margin: '6px 0 4px' }}>{polishSummary(diff)}.</p>
+          <pre className="mono approval-payload polish-diff">
+            {diff.segments.map((seg, i) =>
+              seg.kind === 'same' ? (
+                <span key={i}>{seg.text}</span>
+              ) : seg.kind === 'removed' ? (
+                <del key={i}>
+                  <span className="sr-only">removed: </span>
+                  {seg.text}
+                </del>
+              ) : (
+                <ins key={i}>
+                  <span className="sr-only">added: </span>
+                  {seg.text}
+                </ins>
+              ),
+            )}
+          </pre>
+          <p className="hint" style={{ margin: '4px 0 0' }}>{POLISH_NOTE}</p>
+        </>
+      ) : null}
+    </div>
+  )
 }
 
 /**
@@ -464,6 +520,7 @@ export function DraftQueue({
               ) : (
                 <>
                   <pre className="mono approval-payload">{wordsOf(d).body ?? ''}</pre>
+                  {d.polish ? <PolishDiff polish={d.polish} body={wordsOf(d).body ?? ''} /> : null}
                   {canDecide && !done && wordsEditable(d.channel) ? (
                     <p style={{ margin: '-4px 0 10px' }}>
                       <button

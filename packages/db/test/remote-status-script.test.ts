@@ -50,7 +50,7 @@ describe('tools/remote-status.sh', () => {
     const args = [...program.matchAll(/to_regclass\(([^)]*)\)/g)].map((m) => m[1]!.trim())
     expect(args.length).toBeGreaterThanOrEqual(3)
     for (const arg of args) expect(['$1', 't'], arg).toContain(arg)
-    for (const table of ['message_templates', 'assistant_settings']) {
+    for (const table of ['message_templates', 'assistant_settings', 'assistant_memories', 'draft_originals']) {
       expect(program).toContain(`["${table}"]`)
     }
     expect(program).toContain('<- 0020 is applied')
@@ -59,5 +59,7 @@ describe('tools/remote-status.sh', () => {
     expect(program).toContain('<- 0023 is applied')
     expect(program).toContain('<- 0024 is applied')
     expect(program).toContain('<- 0025 is applied')
+    expect(program).toContain('<- 0030 is applied')
+    expect(program).toContain('<- 0031 is applied')
   })
 })

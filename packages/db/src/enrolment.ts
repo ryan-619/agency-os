@@ -27,6 +27,11 @@
  * short transaction under a per-person advisory lock (`insertDraft`), so two
  * enrolments racing for one person write one draft: the NOT EXISTS alone
  * could not see the other's uncommitted row.
+ *
+ * A model may reword an opener's body (`refine`), only for drafts a person
+ * reads — never under auto-send — and the template it reworded is kept
+ * beside the draft in the same transaction (`draft_originals`, 0031), so
+ * /approvals can say the assistant changed it, and show what.
  */
 import { and, eq, inArray, or, sql } from 'drizzle-orm'
 import {
@@ -42,6 +47,7 @@ import { appendAudit } from './approvals.js'
 import { readCampaign } from './campaigns.js'
 import { listContactsForCompany } from './contacts.js'
 import { previewSend } from './send-preview.js'
+import { draftWordsProblem } from './outreach.js'
 
 export interface EnrolQueued {
   /** The draft written, or null in a dry run, which writes nothing. */
@@ -86,6 +92,13 @@ export type EnrolOutcome =
        * before every planned draft was read.
        */
       readonly suppressedHint: number | null
+      /**
+       * How many of the drafts stored hold words the refiner reworded from the
+       * template (0031: each with its `draft_originals` row). Always 0 on a dry
+       * run, under auto-send — a model never polishes words stored `queued` —
+       * and for a caller that passes no refiner.
+       */
+      readonly polished: number
     }
   | {
       readonly ok: false
@@ -124,11 +137,21 @@ export async function enrolCampaign(
     readonly stopWhen?: () => boolean
     /**
      * Polishes a company's opener before it is written: once per company,
-     * outside any transaction, and only when a draft is about to be stored.
-     * The agent's tool passes the worker's model (`refineDraft`, which keeps
-     * every observed claim or hands the words back unchanged); the web route
-     * passes none, and the template stands. A refiner that throws leaves the
-     * template too — a model is an improvement, never a requirement.
+     * outside any transaction, and only when a draft is about to be stored
+     * for a person to read — never when the campaign auto-sends, read as
+     * enrolment reads the campaign, because a `queued` row goes out with
+     * nobody reading its words (review, 2026-10-16: the tool refuses an
+     * auto-send campaign before it calls, and an owner switching auto-send on
+     * in between got model words queued). Only the BODY is taken, and only
+     * when it can be stored (`draftWordsProblem`) and differs from the
+     * template; the subject is always the template's, and the template is
+     * kept beside the words (`draft_originals`, 0031). The agent's tool
+     * passes the worker's model (`refineDraft`, which keeps every observed
+     * claim or hands the words back unchanged); the web route passes none,
+     * and the template stands. A refiner that throws, or answers with words
+     * that could not be stored — a U+0000 failed the INSERT and enrolment
+     * with it — leaves the template too: a model is an improvement, never a
+     * requirement.
      */
     readonly refine?: (draft: Draft) => Promise<Draft>
   },
@@ -204,6 +227,7 @@ export async function enrolCampaign(
   }
   const queued: EnrolQueued[] = []
   const skipped: EnrolSkipped[] = []
+  let polishedCount = 0
   let truncated = false
   let outOfTime = false
   const stop = (): boolean => {
@@ -268,7 +292,7 @@ export async function enrolCampaign(
     const earlierRows = await priorRows(db, prior, people.map((p) => p.id))
     // The opener depends on the company alone, so it is polished once, for
     // the first person a draft is stored for, and reused for the rest.
-    let opener: Draft | null = null
+    let opener: Opener | null = null
 
     for (const p of people) {
       const who = enrollableContact(p, companyZone.get(c.companyId) ?? null, channel)
@@ -294,16 +318,18 @@ export async function enrolCampaign(
         continue
       }
 
-      if (opener === null) opener = await polished(verdict.draft, args.refine)
+      if (opener === null) opener = await polished(verdict.draft, status === 'awaiting_approval' ? args.refine : undefined, channel)
       const touchId = await insertDraft(db, prior, {
         contactId: p.id,
         companyId: c.companyId,
         status,
-        subject: opener.subject,
-        body: opener.body,
+        subject: opener.words.subject,
+        body: opener.words.body,
+        templateBody: opener.templateBody,
       })
       if (touchId) {
         queued.push({ touchId, contactId: p.id, companyId: c.companyId })
+        if (opener.templateBody !== null) polishedCount += 1
         continue
       }
       // No row means a row that counts landed between the read above and
@@ -346,7 +372,7 @@ export async function enrolCampaign(
     }).catch(() => {})
   }
 
-  return { ok: true, dryRun, status, queued, skipped, truncated, outOfTime, limit, suppressedHint }
+  return { ok: true, dryRun, status, queued, skipped, truncated, outOfTime, limit, suppressedHint, polished: polishedCount }
 }
 
 function boundedLimit(limit: number | undefined): number {
@@ -394,14 +420,34 @@ async function priorRows(
     )
 }
 
-/** The refiner's words, or the template's when there is none or it fails. */
-async function polished(draft: Draft, refine: ((d: Draft) => Promise<Draft>) | undefined): Promise<Draft> {
-  if (!refine) return draft
+/** A company's opener as stored: its words, and the template's body when a model reworded it. */
+interface Opener {
+  readonly words: Draft
+  /** The template's body when `words.body` is the refiner's, else null. */
+  readonly templateBody: string | null
+}
+
+/**
+ * The refiner's BODY under the template's subject, or the template alone when
+ * there is no refiner, it throws, or its body is one that cannot be stored
+ * (`draftWordsProblem`: blank, over `DRAFT_BODY_MAX`, a U+0000) or is the
+ * template's own. `refineDraft` only ever changes the body; taking its whole
+ * draft let a refiner's subject through unread by any check.
+ */
+async function polished(
+  draft: Draft,
+  refine: ((d: Draft) => Promise<Draft>) | undefined,
+  channel: string,
+): Promise<Opener> {
+  const template: Opener = { words: draft, templateBody: null }
+  if (!refine) return template
   try {
     const out = await refine(draft)
-    return out.subject.trim() && out.body.trim() ? out : draft
+    const body = typeof out?.body === 'string' ? out.body : ''
+    if (!body.trim() || body === draft.body || draftWordsProblem(channel, draft.subject, body) !== null) return template
+    return { words: { ...draft, body }, templateBody: draft.body }
   } catch {
-    return draft
+    return template
   }
 }
 
@@ -446,6 +492,13 @@ async function insertDraft(
     readonly status: 'queued' | 'awaiting_approval'
     readonly subject: string
     readonly body: string
+    /**
+     * The template's body when `body` is a model's (0031): written beside the
+     * draft, in its transaction, so polished words never exist without their
+     * original. No savepoint — a fault rolls the draft back with it and
+     * throws, as any fault here does.
+     */
+    readonly templateBody?: string | null
   },
 ): Promise<string | null> {
   const list = (values: readonly string[]) => sql.join(values.map((v) => sql`${v}`), sql`, `)
@@ -455,7 +508,7 @@ async function insertDraft(
     await t.execute(
       sql`SELECT pg_advisory_xact_lock(hashtext('enrol.draft'), hashtext(${`${rule.orgId}:${d.contactId}:${rule.channel}`}))`,
     )
-    return t.execute(sql`
+    const inserted: unknown = await t.execute(sql`
       INSERT INTO touches (org_id, campaign_id, contact_id, company_id, channel, direction, status, subject, body)
       SELECT ${rule.orgId}::uuid, ${rule.campaignId}::uuid, ${d.contactId}::uuid, ${d.companyId}::uuid,
              ${rule.channel}, 'out', ${d.status}, ${d.subject}, ${d.body}
@@ -472,7 +525,17 @@ async function insertDraft(
            }
       )
       RETURNING id`)
+    const id = insertedId(inserted)
+    if (id !== null && d.templateBody != null) {
+      await t.insert(schema.draftOriginals).values({ orgId: rule.orgId, touchId: id, templateBody: d.templateBody, polishedBody: d.body })
+    }
+    return id
   })
+  return typeof res === 'string' ? res : null
+}
+
+/** The id an `INSERT … RETURNING id` answered, or null when it inserted nothing. */
+function insertedId(res: unknown): string | null {
   // node-postgres and PGlite both answer `{ rows }`; an array is accepted too
   // so a driver that returns rows bare cannot read as "nothing inserted".
   const rows = Array.isArray(res) ? res : ((res as { rows?: unknown[] } | null)?.rows ?? [])

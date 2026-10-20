@@ -31,9 +31,10 @@
  * The four keys §7 names are the four keys that exist. Nothing else is set,
  * and nothing else can be.
  */
+import type { MemoryLine } from '@agency/core'
 import type { AgentDefRow } from '@agency/db'
 import type { Logger } from '../logger.js'
-import { TRUE_DATA_SECTION, playbookSection } from './options.js'
+import { TRUE_DATA_SECTION, memorySection, playbookSection } from './options.js'
 
 /** Exactly what a database row may set. Frozen; see the test. */
 export const ALLOWED_AGENT_KEYS = Object.freeze([
@@ -71,16 +72,25 @@ export interface AgentsResult {
  * Like the connector builder: a row that cannot be used is skipped and logged,
  * never thrown on. One malformed subagent must not take the whole chat down.
  */
-export function buildAgents(rows: readonly AgentDefRow[], log: Logger, playbook = ''): AgentsResult {
+export function buildAgents(
+  rows: readonly AgentDefRow[],
+  log: Logger,
+  playbook = '',
+  memories: readonly MemoryLine[] | null = [],
+): AgentsResult {
   // The agency's own description, under the same header the main agent reads
   // it under: a helper drafting an opener should sound like the agency too.
   const section = playbookSection(playbook)
+  // And what the person whose chat this is asked to be remembered (0030), under
+  // the main agent's header too: a helper works for the same person.
+  const remembered = memorySection(memories)
   // Every helper's prompt ends with the same rule about data the main agent
-  // reads (2026-10-13), then the playbook, which stays last. A helper does not
-  // inherit the main prompt, and a row's own prompt is an owner's text in
-  // Settings → Agents that a live database never re-seeds — so this is the one
-  // way the rule reaches every helper there is.
-  const tail = section ? `${TRUE_DATA_SECTION}\n\n${section}` : TRUE_DATA_SECTION
+  // reads (2026-10-13), then the playbook, then the person's memories — the
+  // descriptions stay last. A helper does not inherit the main prompt, and a
+  // row's own prompt is an owner's text in Settings → Agents that a live
+  // database never re-seeds — so this is the one way the rule reaches every
+  // helper there is.
+  const tail = [TRUE_DATA_SECTION, section, remembered].filter((part) => part !== '').join('\n\n')
   const agents: Record<string, BuiltAgent> = {}
   const skipped: { slug: string; why: string }[] = []
 

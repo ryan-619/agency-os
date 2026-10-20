@@ -2,8 +2,8 @@ import { redirect } from 'next/navigation'
 import { can, isStale, parseIcpDefinition, staleAfterDaysOf, type IcpDefinition } from '@agency/core'
 import { and, desc, eq, sql } from 'drizzle-orm'
 import {
-  evidenceAsOfFor, listCampaigns, listContactsForCompany, pendingApprovals, pendingDrafts, previewSend, quotableFindings,
-  readContact, schema, templatesList, type AgencyDb, type StoredWords,
+  draftOriginalsFor, evidenceAsOfFor, listCampaigns, listContactsForCompany, pendingApprovals, pendingDrafts, previewSend,
+  quotableFindings, readContact, schema, templatesList, type AgencyDb, type StoredWords,
 } from '@agency/db/queries'
 import { auth, signOut } from '@/auth'
 import { Shell } from '@/components/shell'
@@ -99,12 +99,16 @@ export default async function ApprovalsPage() {
   const db = getDb() as unknown as AgencyDb
   const now = new Date()
   const [rows, drafts, campaigns, icpRow, templates] = await Promise.all([
-    pendingApprovals(db, user.orgId),
+    // Only the cards this person may decide: a teammate's `delete_memory` carries their memory's words (0030).
+    pendingApprovals(db, user.orgId, 100, user.id),
     pendingDrafts(db, user.orgId),
     listCampaigns(db, user.orgId),
     icpForOrg(user.orgId),
     templatesList(db, user.orgId),
   ])
+  // 0031: the template each reworded opener came from. Unguarded, like the reads above: a failure fails the
+  // page closed, so no card is ever shown without its marker.
+  const originals = await draftOriginalsFor(db, user.orgId, drafts.map((d) => d.touch.id))
   // 0019: the registration an SMS draft names, by id — its ids for the card, never a second copy of its body.
   const templateById = new Map<string, DraftTemplate>(
     templates.map((t) => [t.id, { externalId: t.externalId, senderId: t.senderId, category: t.category, active: t.active }]),
@@ -357,6 +361,11 @@ export default async function ApprovalsPage() {
       }),
       evidence: evidenceFor(d),
       template: d.touch.templateId ? templateById.get(d.touch.templateId) ?? null : null,
+      // The two bodies only, never the row.
+      polish: (() => {
+        const o = originals.get(d.touch.id)
+        return o ? { templateBody: o.templateBody, polishedBody: o.polishedBody } : null
+      })(),
     }
   })
 

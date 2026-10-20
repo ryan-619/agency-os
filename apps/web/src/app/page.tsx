@@ -2,7 +2,7 @@ import { redirect } from 'next/navigation'
 import { sql } from 'drizzle-orm'
 import { NEEDS, can } from '@agency/core'
 import {
-  COMPLIANCE_WINDOW_DAYS, auditResolveActors, auditSubjectsToCompanies, complianceAutoSendOffCold,
+  COMPLIANCE_WINDOW_DAYS, approvalIsFor, auditResolveActors, auditSubjectsToCompanies, complianceAutoSendOffCold,
   complianceColdOptInTouches, complianceDisclosure, complianceDraftsOnStaleEvidence, complianceEvidenceFreshness,
   complianceOptOutsNotRecorded, complianceOptOutsWithoutSuppression, inboxUnhandledCount, listAudit, listDeals,
   nightReportLatest, tasksCounts, todayActions, whatChanged, type AgencyDb,
@@ -40,8 +40,12 @@ export const runtime = 'nodejs'
 const FEED_ROWS = 10
 const MS_PER_DAY = 86_400_000
 
-/** One round trip for the totals row. */
-async function counts(orgId: string) {
+/**
+ * One round trip for the totals row. The approvals count is of the cards
+ * this person may decide (`approvalIsFor`), as /approvals lists them — a
+ * teammate's `delete_memory` card is theirs alone (0030).
+ */
+async function counts(orgId: string, userId: string) {
   const result = await getDb().execute<{
     companies: string
     contacts: string
@@ -57,7 +61,7 @@ async function counts(orgId: string) {
       (SELECT count(*) FROM ${schema.findings}   WHERE org_id = ${orgId}) AS findings,
       (SELECT count(*) FROM ${schema.deals}      WHERE org_id = ${orgId}) AS deals,
       (SELECT count(*) FROM ${schema.campaigns}  WHERE org_id = ${orgId}) AS campaigns,
-      (SELECT count(*) FROM ${schema.approvals}  WHERE org_id = ${orgId} AND status = 'pending') AS approvals,
+      (SELECT count(*) FROM ${schema.approvals}  WHERE org_id = ${orgId} AND status = 'pending' AND ${approvalIsFor(userId)}) AS approvals,
       (SELECT count(*) FROM ${schema.connectors} WHERE org_id = ${orgId} AND enabled) AS connectors
   `)
   // node-postgres returns a QueryResult; the rows are on .rows, not the result.
@@ -138,7 +142,7 @@ export default async function Dashboard() {
   const { staleAfterDays } = readIcp(icp?.definition)
 
   const [c, worker, unhandled, tasks, deals, freshness, compliance, feed, lastRescan, today, night, changed] = await Promise.all([
-    counts(user.orgId),
+    counts(user.orgId, user.id),
     workerStatus(db, now),
     inboxUnhandledCount(db, user.orgId),
     tasksCounts(db, user.orgId, now),

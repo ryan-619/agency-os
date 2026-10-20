@@ -65,6 +65,24 @@
  * them: a person sends it from /tasks, and the worker hands the tick no
  * provider that carries it.
  *
+ * ## A refused mailbox login HOLDS email (2026-10-16)
+ *
+ * That day Gmail refused the operator's login for hours (SMTP 534, IMAP
+ * AUTHENTICATIONFAILED), and every approved email the tick picked up then
+ * would have failed at the login and been left `failed` — which nothing
+ * retries, so a person would have drafted each one again. Now, while the
+ * mailbox's login is known to be refused (`emailLogin`, the worker's
+ * `watchSmtpLogin`), no email row is claimed or dispatched: each is left
+ * exactly as it is — approved or queued, no refusal code, its
+ * `scheduled_for` — and the tick says so once a streak, by ids and a count,
+ * and once when it ends. A login the server refuses AT a send is the same
+ * fact learned later: `dispatchTouch` puts that row back where it was and
+ * throws `SendHeldError` (nothing was offered to the server, so nothing may
+ * have gone), the tick claims no more email, and the watch is told, which
+ * then tries the login every five minutes until it works. A server not
+ * reached holds nothing — that is the network, and the next tick may find
+ * it — and SMS goes through DoveSoft, whose login is not the mailbox's.
+ *
  * ## What is deferred, and what is not
  *
  * The deferrals are `deferUntil`'s, in packages/core — `quiet_hours`,
@@ -76,11 +94,12 @@
 import { and, asc, eq, inArray, isNull, lte, or } from 'drizzle-orm'
 import { deferUntil, type Channel } from '@agency/core'
 import {
-  campaignAutoPause, campaignBounceRates, dispatchTouch, dueTouches, schema,
+  SendHeldError, campaignAutoPause, campaignBounceRates, dispatchTouch, dueTouches, schema,
   type AgencyDb, type MessageProvider, type TouchRow,
 } from '@agency/db'
 import type { Logger } from '../logger.js'
 import { faultFields } from '../log-fields.js'
+import type { MailLogin } from './mail-login.js'
 
 /**
  * The channels a worker provider exists for: email through the mailbox, SMS
@@ -121,7 +140,34 @@ export interface SenderDeps {
    * up; the tick reports their ids. Absent reports nothing.
    */
   readonly unserved?: readonly Channel[]
+  /**
+   * The outgoing mailbox's login as the worker last verified it — the
+   * worker's `watchSmtpLogin`. While `state()` answers `refused`, EMAIL is
+   * held: no email row is claimed or dispatched. `refusedAtSend` hears a
+   * send the server refused at its login, with the transport's own error.
+   * Only `refused` holds: `unreachable` is the network, and `unchecked` and
+   * `ok` are not refusals. Absent holds nothing until a send is refused, and
+   * then only for that tick.
+   */
+  readonly emailLogin?: {
+    readonly state: () => MailLogin
+    readonly refusedAtSend: (err: unknown) => void
+  }
 }
+
+/** Said once a streak, at warn, while a refused mailbox login holds email. */
+export const EMAIL_HELD_LINE = 'email held: the mailbox refused the login — approved email waits until it is fixed'
+/** Said once, at info, when such a streak ends because the mailbox accepted the login. */
+export const EMAIL_RESUMED_LINE = 'email sending resumes: the mailbox accepts the login again'
+/**
+ * Said once, at info, when such a streak ends with no login accepted: the
+ * recheck did not reach the server (`unreachable` — a Mac waking with no
+ * network yet), or there is no watch to ask. Only `refused` holds, so email
+ * is tried again; a refusal at a send holds it again.
+ */
+export const EMAIL_UNHELD_LINE =
+  'email no longer held, though no login has been accepted since the refusal (the mail server was not reached, ' +
+  'or nothing watches it): whether it accepts the login is not known, so sending is tried again'
 
 /**
  * What a running sender remembers between ticks: the waiting rows it last
@@ -131,6 +177,8 @@ export interface SenderDeps {
  */
 export interface SenderMemo {
   waitingReported: string | null
+  /** Whether the email hold now in force — a streak of ticks with the mailbox's login refused — has been said. */
+  emailHeld?: boolean
 }
 
 export interface TickSummary {
@@ -143,6 +191,8 @@ export interface TickSummary {
   readonly autoPaused: number
   /** Due rows on an `unserved` channel, left exactly as they were (at most `WAITING_REPORT_LIMIT`). */
   readonly waiting: number
+  /** Due EMAIL rows held because the mailbox refused the login, left exactly as they were (at most `WAITING_REPORT_LIMIT`). */
+  readonly held: number
 }
 
 /** How many waiting ids one report names. The rest are "more". */
@@ -220,6 +270,33 @@ function providerList(provider: SenderDeps['provider']): readonly MessageProvide
 }
 
 /**
+ * The ids of the due rows on these channels, oldest first — at most
+ * `WAITING_REPORT_LIMIT`, and whether there are more. Due as the sender's
+ * own query reads it, so a row waiting on the clock is not counted. Ids
+ * only: never the recipient, never the words (§2.3).
+ */
+async function dueIdsOn(
+  db: AgencyDb,
+  channels: readonly Channel[],
+  now: Date,
+): Promise<{ readonly ids: readonly string[]; readonly more: boolean }> {
+  const rows = await db
+    .select({ id: schema.touches.id })
+    .from(schema.touches)
+    .where(
+      and(
+        eq(schema.touches.direction, 'out'),
+        inArray(schema.touches.status, ['approved', 'queued']),
+        inArray(schema.touches.channel, [...channels]),
+        or(isNull(schema.touches.scheduledFor), lte(schema.touches.scheduledFor, now)),
+      ),
+    )
+    .orderBy(asc(schema.touches.createdAt))
+    .limit(WAITING_REPORT_LIMIT + 1)
+  return { ids: rows.slice(0, WAITING_REPORT_LIMIT).map((r) => r.id), more: rows.length > WAITING_REPORT_LIMIT }
+}
+
+/**
  * Report the due rows no provider here can carry, and return how many there
  * are (up to `WAITING_REPORT_LIMIT`). Ids only: never the recipient, never
  * the words (§2.3). A row is listed only when it is DUE — one waiting on the
@@ -233,36 +310,50 @@ async function reportWaiting(
 ): Promise<number> {
   const channels = (deps.unserved ?? []).filter((c) => !carried.has(c))
   if (channels.length === 0) return 0
-  let rows: { id: string }[]
+  let due: { readonly ids: readonly string[]; readonly more: boolean }
   try {
-    rows = await deps.db
-      .select({ id: schema.touches.id })
-      .from(schema.touches)
-      .where(
-        and(
-          eq(schema.touches.direction, 'out'),
-          inArray(schema.touches.status, ['approved', 'queued']),
-          inArray(schema.touches.channel, [...channels]),
-          or(isNull(schema.touches.scheduledFor), lte(schema.touches.scheduledFor, now)),
-        ),
-      )
-      .orderBy(asc(schema.touches.createdAt))
-      .limit(WAITING_REPORT_LIMIT + 1)
+    due = await dueIdsOn(deps.db, channels, now)
   } catch (err) {
     deps.log.warn('sender could not read the rows waiting for a provider', faultFields(err))
     return 0
   }
 
-  const ids = rows.slice(0, WAITING_REPORT_LIMIT).map((r) => r.id)
+  const { ids } = due
   const key = ids.length === 0 ? null : `${channels.join(',')}:${ids.join(',')}`
   if (key !== null && key !== memo?.waitingReported) {
     deps.log.warn(`${channels.join(' and ')} rows waiting: no provider`, {
       touchIds: ids,
-      more: rows.length > WAITING_REPORT_LIMIT,
+      more: due.more,
     })
   }
   if (memo) memo.waitingReported = key
   return ids.length
+}
+
+/**
+ * Say, once a streak, that a refused mailbox login holds email — how many
+ * due email rows wait, and their ids — and return the count (up to
+ * `WAITING_REPORT_LIMIT`). Read after the pass, so a row a refusal at a send
+ * put back is among them. Never throws; a read that fails is said, and the
+ * hold is said again on the next tick that can read.
+ */
+async function reportHeld(
+  deps: Pick<SenderDeps, 'db' | 'log'>,
+  now: Date,
+  memo: SenderMemo | undefined,
+): Promise<number> {
+  let due: { readonly ids: readonly string[]; readonly more: boolean }
+  try {
+    due = await dueIdsOn(deps.db, ['email'], now)
+  } catch (err) {
+    deps.log.warn('sender could not read the email rows the refused login holds', faultFields(err))
+    return 0
+  }
+  if (memo?.emailHeld !== true) {
+    deps.log.warn(EMAIL_HELD_LINE, { waiting: due.ids.length, touchIds: due.ids, more: due.more })
+    if (memo) memo.emailHeld = true
+  }
+  return due.ids.length
 }
 
 /**
@@ -278,8 +369,13 @@ async function reportWaiting(
  */
 export async function runSenderTick(deps: SenderDeps, memo?: SenderMemo): Promise<TickSummary> {
   const now = deps.now?.() ?? new Date()
-  const summary = { picked: 0, sent: 0, refused: 0, deferred: 0, failed: 0, autoPaused: 0, waiting: 0 }
+  const summary = { picked: 0, sent: 0, refused: 0, deferred: 0, failed: 0, autoPaused: 0, waiting: 0, held: 0 }
   const carried = providersByChannel(deps.provider)
+  // A refused mailbox login holds email (see the top of this file): from the
+  // start of the tick when the watch says so, or from a send the server
+  // refused at its login, for the rest of it.
+  const carriesEmail = carried.has('email')
+  let emailHeld = carriesEmail && deps.emailLogin?.state() === 'refused'
 
   // Before the pass (see the top of this file), and only when this tick
   // sends email: a bounce is about an address, and a worker carrying SMS
@@ -290,15 +386,21 @@ export async function runSenderTick(deps: SenderDeps, memo?: SenderMemo): Promis
 
   let due
   try {
-    due = await dueTouches(deps.db, deps.batch, now, [...carried.keys()])
+    // A held email is not asked for at all: it is not this tick's to claim.
+    const channels = [...carried.keys()].filter((c) => !(emailHeld && c === 'email'))
+    due = await dueTouches(deps.db, deps.batch, now, channels)
   } catch (err) {
     deps.log.warn('sender could not read the queue', faultFields(err))
+    if (emailHeld) summary.held = await reportHeld(deps, now, memo)
     if (summary.autoPaused > 0) deps.log.info('sender tick', summary)
     return summary
   }
   summary.picked = due.length
 
   for (const touch of due) {
+    // An email behind a send the server refused at its login is left exactly
+    // as it is, unclaimed: the login would refuse it too.
+    if (emailHeld && touch.channel === 'email') continue
     // The due query named only carried channels, so this is never undefined;
     // the guard is for the type, and leaves such a row exactly as it is.
     const provider = carried.get(touch.channel as Channel)
@@ -357,14 +459,36 @@ export async function runSenderTick(deps: SenderDeps, memo?: SenderMemo): Promis
       }
       summary.refused += 1
     } catch (err) {
+      // The server refused the LOGIN: `dispatchTouch` has put the row back
+      // where it was (nothing was offered, so nothing may have gone). No
+      // more email this tick, and the watch hears the transport's own error
+      // — for its codes — so the next ticks hold until the login works.
+      if (err instanceof SendHeldError) {
+        emailHeld = true
+        deps.emailLogin?.refusedAtSend(err.providerError)
+        continue
+      }
       // `dispatchTouch` has already marked the row `failed` with the reason.
       summary.failed += 1
       deps.log.error('a message failed at the provider', {
         touchId: touch.id,
         provider: provider.name,
-        error: err instanceof Error ? err.name : 'UnknownError',
+        ...faultFields(err),
       })
     }
+  }
+
+  // After the pass, so a row a refusal at a send put back is counted.
+  if (emailHeld) {
+    summary.held = await reportHeld(deps, now, memo)
+  } else if (carriesEmail && memo?.emailHeld === true) {
+    // "Accepts the login again" only of a login the watch saw accepted: a
+    // recheck that timed out reads `unreachable`, which ends the hold and
+    // proves nothing about the login.
+    memo.emailHeld = false
+    const login = deps.emailLogin?.state()
+    if (login === 'ok') deps.log.info(EMAIL_RESUMED_LINE)
+    else deps.log.info(EMAIL_UNHELD_LINE, { login: login ?? 'not watched' })
   }
 
   if (summary.picked > 0 || summary.autoPaused > 0) deps.log.info('sender tick', summary)
@@ -387,7 +511,7 @@ export function startSender(deps: SenderDeps & { readonly intervalMs: number }):
   let inFlight: Promise<unknown> = Promise.resolve()
   let queued = false
   let stopped = false
-  const memo: SenderMemo = { waitingReported: null }
+  const memo: SenderMemo = { waitingReported: null, emailHeld: false }
 
   const timer = setInterval(() => {
     if (stopped || queued) return

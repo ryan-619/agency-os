@@ -33,6 +33,15 @@ const DATABASE_GONE = /^(08[0-9A-Z]{3}|57P0[1-3])$/
 
 export const DATABASE_GONE_HINT = 'the database closed the connection or is restarting; the worker retries on its own'
 
+/**
+ * A mail server refused the worker's login (2026-10-16): nodemailer's
+ * `EAUTH`. Not an outage the worker rides out — a person fixes it — and not
+ * a message lost: the sender HOLDS approved email until the login works, and
+ * the `SMTP LOGIN REFUSED` line names the server's status and the fix.
+ */
+export const MAIL_LOGIN_REFUSED_HINT =
+  'the mail server refused the login — approved email is held, not sent, until it is fixed; the SMTP LOGIN REFUSED line says how'
+
 /** A type, not an interface, so it passes as a logger's fields (an index signature). */
 export type FaultFields = {
   readonly error: string
@@ -56,5 +65,6 @@ export function faultFields(err: unknown): FaultFields {
   const upper = code.toUpperCase()
   if (NETWORK_CODES.has(upper)) return { error, code, hint: NETWORK_HINT }
   if (DATABASE_GONE.test(upper)) return { error, code, hint: DATABASE_GONE_HINT }
+  if (code === 'EAUTH') return { error, code, hint: MAIL_LOGIN_REFUSED_HINT }
   return { error, code }
 }

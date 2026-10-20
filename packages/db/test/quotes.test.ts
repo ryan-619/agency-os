@@ -15,6 +15,10 @@ import {
 import { migratedDb, type TestDb } from './helpers.js'
 
 const NOW = new Date('2026-10-08T07:00:00.000Z')
+// A link is stored with the database's own now() as created_at, and
+// share_links_expires_after_created refuses one that expires before it is
+// made — so a link's expiry here is far in the future, never near NOW, or the
+// test breaks the day the calendar passes it (insights.test.ts did, 2026-10-20).
 
 /** The constraint a refused statement broke: drizzle wraps the engine's error, which carries it. */
 async function refusedBy(fn: () => Promise<unknown>): Promise<string> {
@@ -168,7 +172,7 @@ describe('quotes, profiles and share links', () => {
     it('turns an edited sent quote back into a draft and revokes its links', async () => {
       const q = await raise()
       await quoteSend(db, { orgId, quoteId: q.id, actor: userId, now: NOW })
-      const { token } = await shareLinkMint(db, { orgId, kind: 'quote', companyId, quoteId: q.id, createdBy: userId, actor: userId, expiresAt: new Date('2026-10-30T00:00:00Z') })
+      const { token } = await shareLinkMint(db, { orgId, kind: 'quote', companyId, quoteId: q.id, createdBy: userId, actor: userId, expiresAt: new Date('2099-10-30T00:00:00Z') })
       expect(await shareLinkResolve(db, token, 'quote', NOW)).not.toBeNull()
       const r = await quoteUpdate(db, { orgId, quoteId: q.id, patch: { title: 'A better offer' }, actor: userId, now: NOW })
       expect(r).toMatchObject({ ok: true, revised: true, quote: { status: 'draft', seller: null, sentAt: null } })
@@ -213,7 +217,7 @@ describe('quotes, profiles and share links', () => {
         .toMatchObject({ ok: true, quote: { status: 'declined', declineReason: 'Too costly' } })
       const b = await raise()
       await quoteSend(db, { orgId, quoteId: b.id, actor: userId, now: NOW })
-      const { token } = await shareLinkMint(db, { orgId, kind: 'quote', companyId, quoteId: b.id, createdBy: userId, actor: userId, expiresAt: new Date('2026-10-30T00:00:00Z') })
+      const { token } = await shareLinkMint(db, { orgId, kind: 'quote', companyId, quoteId: b.id, createdBy: userId, actor: userId, expiresAt: new Date('2099-10-30T00:00:00Z') })
       await quoteDecide(db, { orgId, quoteId: b.id, to: 'withdrawn', via: 'person', actor: userId, now: NOW })
       expect(await shareLinkResolve(db, token, 'quote', NOW)).toBeNull()
       expect((await quotesList(db, { orgId, companyId })).map((q) => q.status).sort()).toEqual(['declined', 'withdrawn'])
@@ -223,11 +227,11 @@ describe('quotes, profiles and share links', () => {
 
   describe('share links', () => {
     it('resolves only a live link of the kind asked, by its token', async () => {
-      const { token, link } = await shareLinkMint(db, { orgId, kind: 'report', companyId, createdBy: userId, actor: userId, expiresAt: new Date('2026-11-01T00:00:00Z') })
+      const { token, link } = await shareLinkMint(db, { orgId, kind: 'report', companyId, createdBy: userId, actor: userId, expiresAt: new Date('2099-11-01T00:00:00Z') })
       expect(link.tokenHash).not.toContain(token)
       expect((await shareLinkResolve(db, token, 'report', NOW))?.id).toBe(link.id)
       expect(await shareLinkResolve(db, token, 'preview', NOW)).toBeNull()
-      expect(await shareLinkResolve(db, token, 'report', new Date('2026-11-02T00:00:00Z'))).toBeNull()
+      expect(await shareLinkResolve(db, token, 'report', new Date('2099-11-02T00:00:00Z'))).toBeNull()
       expect(await shareLinkResolve(db, 'not-a-token', 'report', NOW)).toBeNull()
       expect(await shareLinkRevoke(db, { orgId, linkId: link.id, actor: userId })).toBe(true)
       expect(await shareLinkResolve(db, token, 'report', NOW)).toBeNull()
@@ -235,7 +239,7 @@ describe('quotes, profiles and share links', () => {
     })
 
     it('gives whoever made the link a task on the first view — a call when there is a phone — and none after', async () => {
-      const { link } = await shareLinkMint(db, { orgId, kind: 'report', companyId, createdBy: userId, actor: userId, expiresAt: new Date('2026-11-01T00:00:00Z') })
+      const { link } = await shareLinkMint(db, { orgId, kind: 'report', companyId, createdBy: userId, actor: userId, expiresAt: new Date('2099-11-01T00:00:00Z') })
       expect(await shareLinkCountView(db, { link, companyName: 'Kumar Dental', now: NOW })).toEqual({ first: true })
       expect(await shareLinkCountView(db, { link, companyName: 'Kumar Dental', now: new Date(NOW.getTime() + 60_000) })).toEqual({ first: false })
       const tasks = await db.select().from(schema.tasks).where(and(eq(schema.tasks.companyId, companyId), eq(schema.tasks.kind, 'call')))
@@ -249,14 +253,14 @@ describe('quotes, profiles and share links', () => {
 
     it('raises a to-do instead of a call for a company with no phone on record', async () => {
       await db.update(schema.companies).set({ phone: null }).where(eq(schema.companies.id, companyId))
-      const { link } = await shareLinkMint(db, { orgId, kind: 'preview', companyId, createdBy: userId, actor: userId, expiresAt: new Date('2026-11-01T00:00:00Z') })
+      const { link } = await shareLinkMint(db, { orgId, kind: 'preview', companyId, createdBy: userId, actor: userId, expiresAt: new Date('2099-11-01T00:00:00Z') })
       await shareLinkCountView(db, { link, companyName: 'Kumar Dental', now: NOW })
       const tasks = await db.select().from(schema.tasks).where(eq(schema.tasks.companyId, companyId))
       expect(tasks.map((t) => [t.kind, t.title])).toEqual([['todo', 'Follow up with Kumar Dental — your website preview link was just opened']])
     })
 
     it('never counts a view of a revoked or expired link', async () => {
-      const { link } = await shareLinkMint(db, { orgId, kind: 'report', companyId, createdBy: userId, actor: userId, expiresAt: new Date('2026-11-01T00:00:00Z') })
+      const { link } = await shareLinkMint(db, { orgId, kind: 'report', companyId, createdBy: userId, actor: userId, expiresAt: new Date('2099-11-01T00:00:00Z') })
       await shareLinkRevoke(db, { orgId, linkId: link.id, actor: userId })
       expect(await shareLinkCountView(db, { link, companyName: 'Kumar Dental', now: NOW })).toEqual({ first: false })
       // The database refuses a link made already expired, so this one expires after it is made, and is read after that.

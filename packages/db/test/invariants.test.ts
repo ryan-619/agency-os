@@ -2063,3 +2063,66 @@ describe('0029 — where an address came from, and a connector that refused', ()
     })
   })
 })
+
+describe('0030 — what a person asked the assistant to remember', () => {
+  let db: TestDb
+  let orgId: string
+  let otherOrgId: string
+  let userId: string
+  let otherUserId: string
+  let otherOrgUserId: string
+
+  beforeAll(async () => {
+    db = await migratedDb()
+    ;[{ id: orgId }] = await db.driver.select<{ id: string }>(`INSERT INTO orgs (name) VALUES ('Agency') RETURNING id`)
+    ;[{ id: otherOrgId }] = await db.driver.select<{ id: string }>(`INSERT INTO orgs (name) VALUES ('Other') RETURNING id`)
+    ;[{ id: userId }] = await db.driver.select<{ id: string }>(
+      `INSERT INTO users (org_id, email, role) VALUES ($1, 'priya@agency.test', 'owner') RETURNING id`, [orgId],
+    )
+    ;[{ id: otherUserId }] = await db.driver.select<{ id: string }>(
+      `INSERT INTO users (org_id, email, role) VALUES ($1, 'ravi@agency.test', 'member') RETURNING id`, [orgId],
+    )
+    ;[{ id: otherOrgUserId }] = await db.driver.select<{ id: string }>(
+      `INSERT INTO users (org_id, email, role) VALUES ($1, 'sam@other.test', 'owner') RETURNING id`, [otherOrgId],
+    )
+  })
+  afterAll(async () => { await db.close() })
+
+  const insert = (text: string, source = 'settings', user = userId, org = orgId) =>
+    db.driver.select<{ id: string }>(
+      `INSERT INTO assistant_memories (org_id, user_id, text, source) VALUES ($1, $2, $3, $4) RETURNING id`,
+      [org, user, text, source],
+    )
+  const reject = (text: string, source = 'settings', user = userId, org = orgId) => expectRejection(() => insert(text, source, user, org))
+
+  it('accepts one trimmed line of 6 to 240 characters, from a chat or the page', async () => {
+    expect(await insert('I prefer short emails', 'chat')).toHaveLength(1)
+    expect(await insert('a'.repeat(240))).toHaveLength(1)
+    expect(await insert('🙂'.repeat(6))).toHaveLength(1)
+  })
+
+  it('REFUSES the length bounds, an untrimmed text and a control character', async () => {
+    expect(await reject('short')).toContain('assistant_memories_text_is_bounded')
+    expect(await reject('a'.repeat(241))).toContain('assistant_memories_text_is_bounded')
+    expect(await reject(' leading space here')).toContain('assistant_memories_text_is_bounded')
+    expect(await reject('trailing space here ')).toContain('assistant_memories_text_is_bounded')
+    expect(await reject('two\nlines of words')).toContain('assistant_memories_text_is_one_line')
+    expect(await reject('a tab\tin the words')).toContain('assistant_memories_text_is_one_line')
+  })
+
+  it('REFUSES a source nobody writes', async () => {
+    for (const source of ['agent', 'page', '', 'Chat']) {
+      expect(await reject(`from ${source || 'nowhere'} words`, source), source).toContain('assistant_memories_source_is_known')
+    }
+  })
+
+  it('REFUSES a person from another org', async () => {
+    expect(await reject('crossing the orgs here', 'settings', otherOrgUserId, orgId)).toContain('assistant_memories_person_in_org')
+  })
+
+  it('REFUSES the same wording twice for one person, whatever its case — and allows it for another', async () => {
+    await insert('never pitch pharma')
+    expect(await reject('Never Pitch Pharma')).toContain('assistant_memories_one_wording')
+    expect(await insert('never pitch pharma', 'settings', otherUserId)).toHaveLength(1)
+  })
+})

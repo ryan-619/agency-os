@@ -163,7 +163,14 @@ describe('an enrolment draft is inserted under a per-person lock', () => {
     expect(lock).toBeGreaterThan(tx)
     expect(insert).toBeGreaterThan(lock)
     // The INSERT runs on the transaction's handle, never the outer pool.
-    expect(body.slice(lock, insert)).toMatch(/return t\.execute\(sql`/)
+    expect(body.slice(lock, insert)).toMatch(/= await t\.execute\(sql`/)
+    expect(body.slice(lock, insert)).not.toMatch(/\bdb\.execute\(/)
+    // 0031: the template a polished draft came from is written on the same handle, after the draft's id, in
+    // the same transaction — so a model's words never exist without their original.
+    const end = body.indexOf('\n}\n')
+    const original = body.indexOf('t.insert(schema.draftOriginals)')
+    expect(original).toBeGreaterThan(insert)
+    expect(original).toBeLessThan(end)
   })
 
   describe('the sequential path', () => {

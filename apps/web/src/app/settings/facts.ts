@@ -45,7 +45,7 @@ const RETIRED_WORKER_WORDS = 'no worker is configured, so nothing is sending or 
  * same reason; `settings-facts.test.ts` holds them equal.
  */
 export const SMTP_LOGIN_REFUSED_WORDS =
-  'the mail server REFUSED the sending login — approved emails will fail until it is fixed where the worker runs (./tools/run-worker.sh --gmail)'
+  'the mail server REFUSED the sending login — approved emails are HELD, not sent, until it is fixed where the worker runs (./tools/run-worker.sh --gmail)'
 export const IMAP_LOGIN_REFUSED_WORDS =
   'the mailbox REFUSED the reply-reading login — replies are not being read until it is fixed where the worker runs (./tools/run-worker.sh --gmail)'
 
@@ -319,6 +319,25 @@ export function sendingAnswer(report: HeartbeatReport | null): { tone: Tone; tex
         text: `Nothing is sending now: the worker's last heartbeat was ${report.ageSeconds === null ? 'unknown' : ago(report.ageSeconds)}. On Fly, check that the machine was not scaled to zero.`,
       }
     case 'live':
+      // A refused sending login HOLDS email (2026-10-16): the sender claims
+      // no email row while it is refused, so each stays approved or queued
+      // with no refusal code, no `scheduled_for` and no error, and only the
+      // worker's log says why — the promise below ("carries its reason on the
+      // message") is false of every email then. Round 4's SMS case, for mail.
+      if ((report.outreach === 'send-and-receive' || report.outreach === 'send-only') && report.smtpLogin === 'refused') {
+        return {
+          tone: 'warn',
+          text:
+            'A worker is alive, but the mail server refused its sending login, so approved emails are HELD: each waits ' +
+            'as it is — approved or queued, with no reason on the message — and only the worker’s log says why ' +
+            '(SMTP LOGIN REFUSED), until the login is fixed where the worker runs (./tools/run-worker.sh --gmail).' +
+            (report.sms === 'on'
+              ? ' Approved texts still go through DoveSoft.'
+              : report.sms === 'off'
+                ? ' SMS is off in that worker, so an approved SMS waits with no reason on it as well.'
+                : ''),
+        }
+      }
       if (report.outreach === 'disabled' && report.sms === 'on') {
         return {
           tone: 'ok',

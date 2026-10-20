@@ -20,6 +20,7 @@
  */
 import { shortDate } from './consent-view'
 import { refusalWords } from './refusal-words'
+import type { WordDiff } from './word-diff'
 
 // ---------------------------------------------------------------------------
 // The per-candidate decision
@@ -817,3 +818,58 @@ export function approvability(card: {
   if (card.block) return { ok: false, why: card.block }
   return { ok: true }
 }
+
+// ---------------------------------------------------------------------------
+// What the assistant changed in an opener (0031)
+// ---------------------------------------------------------------------------
+
+/** A reworded opener's two bodies, as /approvals hands them to the card — nothing else of the row. */
+export interface DraftPolish {
+  /** What `draftOpener` wrote from the scan. */
+  readonly templateBody: string
+  /** What the draft said when it was stored: the model's words. */
+  readonly polishedBody: string
+}
+
+export interface PolishLine {
+  /** The words have changed since they were stored — by a person on this page, or by chat's edit_draft. */
+  readonly editedSince: boolean
+  readonly label: string
+  /** The button that opens the diff. */
+  readonly toggle: string
+}
+
+/**
+ * The marker under a reworded opener. Whose change it is cannot be told once
+ * the words were edited, so the diff is then labelled as what differs from
+ * the template — whoever changed it.
+ */
+export function polishLine(p: DraftPolish, currentBody: string | null): PolishLine {
+  const editedSince = (currentBody ?? '') !== p.polishedBody
+  return editedSince
+    ? {
+        editedSince,
+        label: 'The assistant reworded this opener from the template, and it has been edited since.',
+        toggle: 'Show what differs from the template',
+      }
+    : { editedSince, label: 'The assistant reworded this opener from the template.', toggle: 'Show what changed' }
+}
+
+/** One line above the diff: how much changed, in words. */
+export function polishSummary(diff: WordDiff): string {
+  if (!diff.exact) return 'Too long to compare word by word — the changed stretch is shown whole'
+  if (diff.added === 0 && diff.removed === 0) {
+    return diff.segments.some((s) => s.kind !== 'same') ? 'Only the spacing differs' : 'It reads exactly as the template again'
+  }
+  return `${diff.added} ${diff.added === 1 ? 'word' : 'words'} added and ${diff.removed} removed`
+}
+
+/**
+ * Under the diff. It never says the change was checked or verified — nothing
+ * here checked it, a person reading it is the check — and never that the
+ * words go out: approving is not sending. Nor does it point at "the evidence
+ * below", which a stale or superseded card does not show.
+ */
+export const POLISH_NOTE =
+  'Struck through: the template’s words, written from what the scan observed. Underlined: what this draft says in ' +
+  'their place — read it for anything the scan did not observe.'

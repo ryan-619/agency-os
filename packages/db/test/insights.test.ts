@@ -73,10 +73,13 @@ describe('what’s working', () => {
   })
 
   it('counts links made and opened, and what quotes became', async () => {
+    // Made on the test's clock, not the machine's: a link stored with the
+    // real now() and an expiry ten days after NOW broke the moment the
+    // calendar passed it (share_links_expires_after_created, 2026-10-20).
     const d1 = await person('smile.in', 'dentist', 'Bengaluru')
     await db.insert(schema.shareLinks).values([
-      { orgId, kind: 'report', companyId: d1.companyId, tokenHash: 'a'.repeat(64), expiresAt: new Date(NOW.getTime() + 10 * DAY), viewCount: 2, firstViewedAt: ago(1), lastViewedAt: ago(1) },
-      { orgId, kind: 'report', companyId: d1.companyId, tokenHash: 'b'.repeat(64), expiresAt: new Date(NOW.getTime() + 10 * DAY) },
+      { orgId, kind: 'report', companyId: d1.companyId, tokenHash: 'a'.repeat(64), createdAt: ago(2), expiresAt: new Date(NOW.getTime() + 10 * DAY), viewCount: 2, firstViewedAt: ago(1), lastViewedAt: ago(1) },
+      { orgId, kind: 'report', companyId: d1.companyId, tokenHash: 'b'.repeat(64), createdAt: ago(2), expiresAt: new Date(NOW.getTime() + 10 * DAY) },
     ])
     const w = await whatsWorking(db, { orgId, now: NOW })
     expect(w.pages).toEqual([{ kind: 'report', made: 2, opened: 1 }])

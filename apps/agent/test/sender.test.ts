@@ -10,7 +10,9 @@
  *
  * The provider counts and never sends. Every test asserts against the count.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { drizzle } from 'drizzle-orm/pglite'
 import { eq, inArray } from 'drizzle-orm'
 import { createDryRunProvider, schema, type AgencyDb, type MessageProvider } from '@agency/db'
@@ -19,7 +21,8 @@ import { migratedDb,type TestDb } from '../../../packages/db/test/helpers.js'
 import type { loadEnv } from '../src/env.js'
 import type { Logger } from '../src/logger.js'
 import { outreachOptions } from '../src/outreach/options.js'
-import { runSenderTick } from '../src/outreach/sender.js'
+import { EMAIL_UNHELD_LINE, runSenderTick, type SenderMemo } from '../src/outreach/sender.js'
+import type { MailLogin } from '../src/outreach/mail-login.js'
 
 const silent = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} }
 /** Midday UTC: midday in London. */
@@ -507,6 +510,233 @@ describe('the sender tick', () => {
       await runSenderTick({ db, provider: recording, log: silent, batch: 20, now: () => NOON, ...on() })
       expect(recording.seen).toEqual([])
     })
+  })
+
+  /**
+   * 2026-10-16: Gmail refused the mailbox's login for hours, and every
+   * approved email the tick picked up then would have failed at the login
+   * and been left `failed` — for a person to draft again. Now a refused
+   * login HOLDS email: while the watch says refused, no email row is
+   * claimed or dispatched; a refusal heard at a send puts that row back and
+   * stops email for the tick. A server not reached holds nothing.
+   */
+  describe('a mailbox that refused the login', () => {
+    const HELD = 'email held: the mailbox refused the login — approved email waits until it is fixed'
+    const RESUMED = 'email sending resumes: the mailbox accepts the login again'
+
+    /** The watch as the sender sees it: a state it can be told about. */
+    const loginWatch = (initial: MailLogin) => {
+      const w = {
+        current: initial,
+        state: () => w.current,
+        refusedAtSend: vi.fn((_err: unknown) => {
+          w.current = 'refused'
+        }),
+      }
+      return w
+    }
+    /** What nodemailer throws when Gmail refuses the login at a send. */
+    const gmail534 = () =>
+      Object.assign(new Error('Invalid login: 534-5.7.14 <https://accounts.google.com/x?plt=SECRET-TOKEN>'), {
+        code: 'EAUTH', responseCode: 534, command: 'AUTH PLAIN',
+        response: '534-5.7.14 <https://accounts.google.com/x?plt=SECRET-TOKEN> Please log in',
+      })
+    /** A mailbox whose login is refused at the first `failures` sends, classified as the SMTP provider classifies it. */
+    const refusingAtSend = (failures = Infinity) => {
+      const box = {
+        name: 'smtp',
+        channels: ['email'] as const,
+        attempts: 0,
+        sent: [] as string[],
+        thrown: [] as unknown[],
+        loginRefused: (err: unknown) => (err as { code?: unknown }).code === 'EAUTH',
+        async send(m: { to: string }) {
+          box.attempts += 1
+          if (box.attempts <= failures) {
+            const err = gmail534()
+            box.thrown.push(err)
+            throw err
+          }
+          box.sent.push(m.to)
+          return { providerId: `<sent-${box.sent.length}@agency.test>` }
+        },
+      }
+      return box
+    }
+    const without = (r: Record<string, unknown>) => {
+      const { updatedAt: _moved, ...rest } = r
+      return rest
+    }
+
+    it('claims and sends no email while the login is refused, and leaves every row exactly as it was', async () => {
+      const a = await approved({ createdAt: new Date(NOON.getTime() - 2_000) })
+      const b = await approved({ createdAt: new Date(NOON.getTime() - 1_000), scheduledFor: new Date(NOON.getTime() - 60_000) })
+      const log = keepingLog()
+      const s = await runSenderTick({ db, provider, log, batch: 20, now: () => NOON, emailLogin: loginWatch('refused') })
+      expect(s).toMatchObject({ picked: 0, sent: 0, failed: 0, refused: 0, deferred: 0, held: 2 })
+      expect(provider.sent).toEqual([])
+      // Not one write: approved, no refusal code, its scheduled_for, no recipient — `updated_at` included.
+      expect(await reread(a.id)).toEqual(a)
+      expect(await reread(b.id)).toEqual(b)
+      expect(log.lines.filter((l) => l.msg === HELD)).toEqual([
+        { level: 'warn', msg: HELD, fields: { waiting: 2, touchIds: [a.id, b.id], more: false } },
+      ])
+    })
+
+    it('says so once a streak, and once when it resumes — then sends what waited', async () => {
+      const a = await approved()
+      const log = keepingLog()
+      const watch = loginWatch('refused')
+      const memo: SenderMemo = { waitingReported: null }
+      const run = () => runSenderTick({ db, provider, log, batch: 20, now: () => NOON, emailLogin: watch }, memo)
+      await run()
+      await run()
+      await run()
+      expect(log.lines.filter((l) => l.msg === HELD)).toHaveLength(1)
+      expect(provider.sent).toEqual([])
+
+      watch.current = 'ok'
+      const s = await run()
+      expect(s).toMatchObject({ picked: 1, sent: 1, held: 0 })
+      expect((await reread(a.id)).status).toBe('sent')
+      expect(log.lines.filter((l) => l.msg === RESUMED)).toEqual([{ level: 'info', msg: RESUMED, fields: undefined }])
+      await run()
+      expect(log.lines.filter((l) => l.msg === RESUMED)).toHaveLength(1)
+
+      // A new streak is said again.
+      watch.current = 'refused'
+      await approved()
+      await run()
+      expect(log.lines.filter((l) => l.msg === HELD)).toHaveLength(2)
+    })
+
+    /**
+     * A recheck that times out (20 s on flaky Wi-Fi, a Mac waking offline)
+     * reads `unreachable`, which ends the hold — and proves nothing about the
+     * login. "Accepts the login again" was said of it all the same.
+     */
+    it('does not say the mailbox accepts the login when the hold ends on a server not reached', async () => {
+      await approved()
+      const log = keepingLog()
+      const watch = loginWatch('refused')
+      const memo: SenderMemo = { waitingReported: null }
+      const run = () => runSenderTick({ db, provider, log, batch: 20, now: () => NOON, emailLogin: watch }, memo)
+      await run()
+      expect(log.lines.filter((l) => l.msg === HELD)).toHaveLength(1)
+
+      watch.current = 'unreachable'
+      await run()
+      expect(log.lines.some((l) => l.msg === RESUMED)).toBe(false)
+      expect(log.lines.filter((l) => l.msg === EMAIL_UNHELD_LINE)).toEqual([
+        { level: 'info', msg: EMAIL_UNHELD_LINE, fields: { login: 'unreachable' } },
+      ])
+      expect(EMAIL_UNHELD_LINE).not.toMatch(/accepts the login again/)
+      // Said once: the streak is over, and the next tick says nothing more.
+      await run()
+      expect(log.lines.filter((l) => l.msg === EMAIL_UNHELD_LINE)).toHaveLength(1)
+
+      // And a login accepted later is not announced as a resumption of a hold already ended.
+      watch.current = 'ok'
+      await run()
+      expect(log.lines.some((l) => l.msg === RESUMED)).toBe(false)
+    })
+
+    it('holds nothing for a server not reached, or a login not yet checked: only a REFUSED login holds', async () => {
+      for (const state of ['unreachable', 'unchecked', 'ok'] as const) {
+        const t = await approved()
+        const log = keepingLog()
+        const s = await runSenderTick({ db, provider, log, batch: 20, now: () => NOON, emailLogin: loginWatch(state) })
+        expect(s, state).toMatchObject({ sent: 1, held: 0 })
+        expect((await reread(t.id)).status, state).toBe('sent')
+        expect(log.lines.some((l) => l.msg === HELD), state).toBe(false)
+      }
+    })
+
+    it('a login refused AT A SEND puts that message back, sends no more email this tick, and tells the watch', async () => {
+      const a = await approved({ subject: 'first', createdAt: new Date(NOON.getTime() - 2_000) })
+      const b = await approved({ subject: 'second', createdAt: new Date(NOON.getTime() - 1_000) })
+      const box = refusingAtSend()
+      const watch = loginWatch('ok')
+      const log = keepingLog()
+      const memo: SenderMemo = { waitingReported: null }
+      const s = await runSenderTick({ db, provider: box, log, batch: 20, now: () => NOON, emailLogin: watch }, memo)
+
+      expect(box.attempts).toBe(1)
+      expect(s).toMatchObject({ picked: 2, sent: 0, failed: 0, held: 2 })
+      // The first was claimed and put back; the second never claimed. Neither is failed.
+      expect(without(await reread(a.id))).toEqual(without(a))
+      expect(await reread(b.id)).toEqual(b)
+      const failedAudits = await db.select().from(schema.auditLog).where(eq(schema.auditLog.action, 'send.failed'))
+      expect(failedAudits).toEqual([])
+      // The watch hears the transport's own error, to read its codes from, and now reads refused.
+      expect(watch.refusedAtSend).toHaveBeenCalledTimes(1)
+      expect(watch.refusedAtSend).toHaveBeenCalledWith(box.thrown[0])
+      expect(log.lines.filter((l) => l.msg === HELD)).toEqual([
+        { level: 'warn', msg: HELD, fields: { waiting: 2, touchIds: [a.id, b.id], more: false } },
+      ])
+      expect(log.lines.some((l) => l.msg === 'a message failed at the provider')).toBe(false)
+      expect(JSON.stringify(log.lines)).not.toMatch(/SECRET-TOKEN|accounts\.google/)
+
+      // The next tick holds on the watch's answer: no attempt, no second line.
+      const next = await runSenderTick({ db, provider: box, log, batch: 20, now: () => NOON, emailLogin: watch }, memo)
+      expect(next).toMatchObject({ picked: 0, held: 2 })
+      expect(box.attempts).toBe(1)
+      expect(log.lines.filter((l) => l.msg === HELD)).toHaveLength(1)
+    })
+
+    it('without a watch, a refusal at a send still stops email for the tick, and the next tick tries again', async () => {
+      await approved()
+      await approved()
+      const box = refusingAtSend(1)
+      const s = await runSenderTick({ db, provider: box, log: silent, batch: 20, now: () => NOON })
+      expect(s).toMatchObject({ sent: 0, failed: 0, held: 2 })
+      expect(box.attempts).toBe(1)
+      const again = await runSenderTick({ db, provider: box, log: silent, batch: 20, now: () => NOON })
+      expect(again).toMatchObject({ picked: 2, sent: 2, held: 0 })
+    })
+
+    it('any other failure at the provider is still a failure, and does not hold email', async () => {
+      const a = await approved({ createdAt: new Date(NOON.getTime() - 2_000) })
+      const b = await approved({ createdAt: new Date(NOON.getTime() - 1_000) })
+      const watch = loginWatch('ok')
+      let calls = 0
+      const flaky = {
+        name: 'smtp',
+        channels: ['email'] as const,
+        loginRefused: (err: unknown) => (err as { code?: unknown }).code === 'EAUTH',
+        async send() {
+          calls += 1
+          if (calls === 1) throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNECTION' })
+          return { providerId: '<ok@agency.test>' }
+        },
+      }
+      const log = keepingLog()
+      const s = await runSenderTick({ db, provider: flaky, log, batch: 20, now: () => NOON, emailLogin: watch })
+      expect(s).toMatchObject({ sent: 1, failed: 1, held: 0 })
+      expect((await reread(a.id)).status).toBe('failed')
+      expect((await reread(b.id)).status).toBe('sent')
+      expect(watch.refusedAtSend).not.toHaveBeenCalled()
+      // The failure's line names the transport's code, never its words.
+      expect(log.lines.find((l) => l.msg === 'a message failed at the provider')?.fields).toMatchObject({
+        touchId: a.id, provider: 'smtp', error: 'Error', code: 'ECONNECTION',
+      })
+    })
+  })
+})
+
+/**
+ * The hold is only as good as its wiring: the worker must hand the sender
+ * the SAME watch the heartbeat reads, or a refused login would show on the
+ * dashboard while the tick went on failing approved email (2026-10-16).
+ */
+describe('the worker wires the mailbox login into the sender', () => {
+  const worker = readFileSync(fileURLToPath(new URL('../src/worker.ts', import.meta.url)), 'utf8')
+
+  it('hands startSender the SMTP watch as emailLogin, and stops the watch on shutdown', () => {
+    expect(worker).toMatch(/const watch = watchSmtpLogin\(smtpProvider, \{[\s\S]*?onState: \(state\) => \{\s*smtpLogin = state\s*\}/)
+    expect(worker).toContain('smtpWatch = watch')
+    expect(worker).toContain('stops.push(async () => watch.stop())')
+    expect(worker).toMatch(/startSender\(\{[\s\S]*?\.\.\.\(smtpWatch \? \{ emailLogin: smtpWatch \} : \{\}\),[\s\S]*?\}\),/)
   })
 })
 

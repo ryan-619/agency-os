@@ -44,5 +44,6 @@ describe('pgConnectionString', () => {
     expect(src('apps/agent/src/worker.ts')).toMatch(/const databaseUrl = pgConnectionString\(env\.DATABASE_URL\)/)
     expect(src('apps/voice/src/main.ts')).toMatch(/connectionString: pgConnectionString\(env\.DATABASE_URL\)/)
     expect(src('packages/db/src/cli.ts')).toMatch(/new Client\(\{ connectionString: pgConnectionString\(url\) \}\)/)
+    expect(src('tools/connector-keys.ts')).toMatch(/new Pool\(\{ connectionString: pgConnectionString\(url\), max: 2 \}\)/)
   })
 })

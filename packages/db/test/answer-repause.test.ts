@@ -186,6 +186,36 @@ describe('an answer to a reply that never goes', () => {
       expect(JSON.stringify(paused!.detail)).not.toContain('replied 20')
     })
 
+    /**
+     * 2026-10-16: a login the mail server refused is not an answer that
+     * failed. Nothing was offered to the server, so the answer goes back to
+     * `approved` — still on its way — and the reply's pause stays OFF: the
+     * guard above (another answer of theirs is still on its way) would say
+     * the same of a second one, and this one has not ended.
+     */
+    it('an answer whose send the server refused at its LOGIN: back to approved, and nobody is paused again', async () => {
+      const { answer } = await answered()
+      const refusedLogin: MessageProvider = {
+        name: 'smtp',
+        channels: ['email'],
+        loginRefused: (err) => (err as { code?: unknown }).code === 'EAUTH',
+        async send() {
+          throw Object.assign(new Error('Invalid login: 535-5.7.8 Username and Password not accepted'), {
+            code: 'EAUTH', responseCode: 535, command: 'AUTH PLAIN',
+          })
+        },
+      }
+      await expect(send(answer, refusedLogin)).rejects.toMatchObject({ name: 'SendHeldError' })
+      expect(await touchRow(answer.id)).toMatchObject({ status: 'approved', refusalCode: null, sentAt: null, error: null })
+      expect((await contactRow()).pausedAt).toBeNull()
+      expect(await auditRows('contact.paused')).toEqual([])
+      expect(await auditRows('send.failed')).toEqual([])
+
+      // Once the login works, the same answer goes, from where it waited.
+      const sent = await send(await touchRow(answer.id), provider())
+      expect(sent.sent).toBe(true)
+    })
+
     for (const [label, refuse, code] of [
       [
         'their address bounced after it was approved',

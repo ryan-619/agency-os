@@ -1,7 +1,8 @@
-import { requestBrief, saveBrief, savePlaybook, type AgencyDb } from '@agency/db/queries'
+import { memoryDelete, memorySave, requestBrief, saveBrief, savePlaybook, type AgencyDb } from '@agency/db/queries'
 
 /**
- * The three writes Settings → Assistant makes (0020), everything but the
+ * The writes Settings → Assistant makes (0020, and a person's memories since
+ * 0030), everything but the
  * session and the body's bytes: the one call each makes, and what its answer
  * — or a database fault under it — becomes on the wire.
  *
@@ -74,6 +75,46 @@ export async function briefRunAnswer(
     return { status: 202, body: { ok: true } }
   } catch (err) {
     log.error('a morning brief could not be requested', { error: faultClass(err) })
+    return { status: 500, body: { error: ASSISTANT_SAVE_FAULT } }
+  }
+}
+
+/**
+ * POST /api/settings/assistant/memories: one memory for the person signed
+ * in, typed on the page. A refusal of its words is 400 with `memorySave`'s
+ * sentence, the cap 409; a fault 500, its class logged and never the words.
+ */
+export async function memoryAddAnswer(
+  db: AgencyDb,
+  args: { readonly orgId: string; readonly userId: string; readonly text: string },
+  log: AssistantLog,
+): Promise<WireAnswer> {
+  try {
+    const r = await memorySave(db, { orgId: args.orgId, userId: args.userId, text: args.text, source: 'settings', actor: args.userId })
+    if (!r.ok) return { status: r.reason === 'too_many' ? 409 : 400, body: { error: r.message, reason: r.reason } }
+    return { status: r.alreadySaved ? 200 : 201, body: { ok: true, id: r.id, alreadySaved: r.alreadySaved } }
+  } catch (err) {
+    log.error('a memory could not be saved', { error: faultClass(err) })
+    return { status: 500, body: { error: ASSISTANT_SAVE_FAULT } }
+  }
+}
+
+/**
+ * DELETE /api/settings/assistant/memories/[id]: one of the signed-in
+ * person's own memories, while its words are still the ones the page showed.
+ * Another person's, one already gone and one whose words changed are all 404.
+ */
+export async function memoryDeleteAnswer(
+  db: AgencyDb,
+  args: { readonly orgId: string; readonly userId: string; readonly id: string; readonly expectedText: string },
+  log: AssistantLog,
+): Promise<WireAnswer> {
+  try {
+    const r = await memoryDelete(db, { ...args, actor: args.userId, via: 'settings' })
+    if (!r.ok) return { status: 404, body: { error: r.message, reason: r.reason } }
+    return { status: 200, body: { ok: true, id: r.id } }
+  } catch (err) {
+    log.error('a memory could not be deleted', { error: faultClass(err) })
     return { status: 500, body: { error: ASSISTANT_SAVE_FAULT } }
   }
 }

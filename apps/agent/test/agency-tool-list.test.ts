@@ -58,6 +58,9 @@ describe('the agency tools the model is shown', () => {
     if (!listing.ok) return
     expect([...listing.names].sort()).toEqual(ALL_NAMES)
     expect(ALL_NAMES.length).toBeGreaterThanOrEqual(52)
+    // Operator memory (0030): seventy-nine, the two memory tools among them.
+    expect(ALL_NAMES).toHaveLength(79)
+    expect(ALL_NAMES).toEqual(expect.arrayContaining(['remember', 'delete_memory']))
     expect(await unlistableAgencyTools()).toEqual({ unlistable: [] })
   })
 

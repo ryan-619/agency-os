@@ -5,11 +5,15 @@ import { useRouter } from 'next/navigation'
 import { When } from '@/components/when'
 import { knownTimeZones } from '@/lib/wall-clock'
 import { ToastOn } from '../../../components/toast/toast-on'
-import { BRIEF_LIMITS, BRIEF_STEPS, PLAYBOOK_ABOUT, PLAYBOOK_COST_NOTE, PLAYBOOK_OUTLINE, type Line } from './words'
+import { toast } from '../../../components/toast/toast'
+import {
+  BRIEF_LIMITS, BRIEF_STEPS, MEMORY_ABOUT, MEMORY_ALREADY_SAVED, MEMORY_DELETED, MEMORY_LIMITS, MEMORY_SAVED,
+  PLAYBOOK_ABOUT, PLAYBOOK_COST_NOTE, PLAYBOOK_OUTLINE, memoryDeleteConfirm, memoryHeading, memorySourceWords, type Line,
+} from './words'
 
 /**
- * Settings → Assistant's two forms (0020): the playbook, and the morning
- * brief with its "Run it now".
+ * Settings → Assistant's forms (0020): the playbook, the person's own
+ * memories (0030), and the morning brief with its "Run it now".
  *
  * Every rule is the server's — `savePlaybook`, `saveBrief` and `requestBrief`
  * refuse with a sentence, and this renders the sentence. A member sees the
@@ -36,6 +40,22 @@ export interface AssistantPanelProps {
     readonly startedAt: string
     readonly owner: string | null
   } | null
+  /**
+   * The signed-in person's own memories (0030), or null for somebody who does
+   * not use chat. `rows` is null when they could not be read.
+   */
+  readonly memory: {
+    readonly rows: readonly MemoryItem[] | null
+    readonly max: number
+    readonly textMax: number
+  } | null
+}
+
+export interface MemoryItem {
+  readonly id: string
+  readonly text: string
+  readonly source: 'chat' | 'settings'
+  readonly savedAt: string
 }
 
 const noteClass = (tone: Line['tone']): string => (tone === 'warn' ? 'note note-warn' : 'note')
@@ -47,6 +67,7 @@ export function AssistantPanel(props: AssistantPanelProps) {
   return (
     <>
       <PlaybookForm {...props} />
+      {props.memory ? <MemoryForm memory={props.memory} /> : null}
       <BriefForm {...props} />
     </>
   )
@@ -138,6 +159,130 @@ function PlaybookForm({ canWrite, playbook, playbookMax, playbookSavedBy, playbo
         )}
         {error ? <div className="err-line">{error}</div> : null}
         <ToastOn message={done} />
+      </div>
+    </>
+  )
+}
+
+/** Code points, as Postgres and `memorySave` count them, after whitespace is collapsed. */
+const memoryChars = (s: string): number => [...s.replace(/\s+/g, ' ').trim()].length
+
+/**
+ * The person's own memories (0030): each with where it came from, its date
+ * and a Delete, and a box to add one. Every refusal is the server's sentence.
+ */
+function MemoryForm({ memory }: { memory: NonNullable<AssistantPanelProps['memory']> }) {
+  const router = useRouter()
+  const [text, setText] = useState('')
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState('')
+  const rows = memory.rows
+  const count = memoryChars(text)
+  const over = count > memory.textMax
+  const full = rows !== null && rows.length >= memory.max
+
+  const add = async (): Promise<void> => {
+    setBusy('add')
+    setError('')
+    try {
+      const res = await fetch('/api/settings/assistant/memories', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text }),
+      })
+      const b = (await res.json().catch(() => ({}))) as { error?: string; alreadySaved?: boolean }
+      if (!res.ok) {
+        setError(b.error ?? 'That did not work.')
+        return
+      }
+      toast.success(b.alreadySaved ? MEMORY_ALREADY_SAVED : MEMORY_SAVED)
+      setText('')
+      router.refresh()
+    } catch {
+      setError('The request did not complete. Try again.')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const remove = async (row: MemoryItem): Promise<void> => {
+    if (!window.confirm(memoryDeleteConfirm(row.text))) return
+    setBusy(row.id)
+    setError('')
+    try {
+      const res = await fetch(`/api/settings/assistant/memories/${row.id}`, {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ expectedText: row.text }),
+      })
+      const b = (await res.json().catch(() => ({}))) as { error?: string }
+      if (!res.ok) {
+        setError(b.error ?? 'That did not work.')
+        return
+      }
+      toast.success(MEMORY_DELETED)
+      router.refresh()
+    } catch {
+      setError('The request did not complete. Reload the page to see whether it is still there before trying again.')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <>
+      <h2>{memoryHeading(rows?.length ?? 0, memory.max)}</h2>
+      <p className="muted" style={{ fontSize: 13.5, maxWidth: 760 }}>{MEMORY_ABOUT}</p>
+      <div className="row-card">
+        {rows === null ? (
+          <p className="err-line">Your memories could not be read just now. Reload the page to try again.</p>
+        ) : rows.length === 0 ? (
+          <p className="muted" style={{ fontSize: 13.5, marginTop: 0 }}>
+            Nothing yet. Tell the assistant “remember I prefer short emails” in a chat, or add one below.
+          </p>
+        ) : (
+          <ul style={{ listStyle: 'none', padding: 0, margin: '0 0 10px' }}>
+            {rows.map((row) => (
+              <li key={row.id} style={{ display: 'flex', gap: 10, alignItems: 'baseline', padding: '6px 0', borderBottom: '1px solid var(--line, #e5e7eb)' }}>
+                <span style={{ flex: 1, fontSize: 14 }}>“{row.text}”</span>
+                <span className="muted" style={{ fontSize: 12.5, whiteSpace: 'nowrap' }}>
+                  {memorySourceWords(row.source)}, <When iso={row.savedAt} />
+                </span>
+                <button type="button" className="linkish" disabled={busy !== null} onClick={() => void remove(row)}>
+                  {busy === row.id ? 'Deleting…' : 'Delete'}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {rows !== null ? (
+          <>
+            <label>
+              Add one
+              <input
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                disabled={full}
+                maxLength={memory.textMax * 4}
+                placeholder={full ? `You keep ${memory.max} already — delete one first.` : 'I prefer short emails under 120 words'}
+                aria-label="A memory to add"
+              />
+            </label>
+            <div className="muted" style={{ fontSize: 12.5, marginTop: 6 }}>
+              <span style={over ? { color: 'var(--danger, #b42318)', fontWeight: 600 } : undefined}>
+                {count} of {memory.textMax} characters
+              </span>
+              {' · '}
+              {MEMORY_LIMITS}
+            </div>
+            <div className="row-actions" style={{ marginTop: 10 }}>
+              <button type="button" disabled={busy !== null || over || full || text.trim() === ''} onClick={() => void add()}>
+                {busy === 'add' ? 'Saving…' : 'Save memory'}
+              </button>
+            </div>
+          </>
+        ) : null}
+        {error ? <div className="err-line" role="alert">{error}</div> : null}
       </div>
     </>
   )

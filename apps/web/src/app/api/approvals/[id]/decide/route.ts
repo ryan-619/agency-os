@@ -20,6 +20,8 @@ import type { AgencyDb } from '@agency/db/queries'
  *        card can re-render as "Priya approved this" instead of an error
  *   410  it expired while the tab was open
  *   404  no such approval in this org
+ *   403  a card only the person whose chat asked may decide (0030: a
+ *        `delete_memory`, whose words are theirs), and this is somebody else
  *
  * The 409 is the one worth designing for. Two people looking at the same queue
  * is the normal case in a five-person agency, and a race that surfaces as a
@@ -103,6 +105,14 @@ export async function POST(
       return NextResponse.json({ error: 'expired', expiresAt: outcome.row.expiresAt }, { status: 410 })
     case 'not_permitted':
       return NextResponse.json({ error: 'forbidden' }, { status: 403 })
+    case 'not_the_asker':
+      return NextResponse.json(
+        {
+          error: 'not_the_asker',
+          message: 'Only the person whose chat asked can decide this — it is about one of their own saved memories.',
+        },
+        { status: 403 },
+      )
     default:
       return NextResponse.json({ error: 'not_found' }, { status: 404 })
   }

@@ -871,6 +871,8 @@ export const enrolContacts: AgencyToolSpec<typeof enrolContactsShape> = {
       outOfTime: r.outOfTime,
       limit: r.limit,
       suppressedHint: r.suppressedHint,
+      // 0031: drafts whose body the worker's model reworded, each with its template kept beside it.
+      polished: r.polished,
     }
 
     if (r.dryRun) {
@@ -911,13 +913,18 @@ export const enrolContacts: AgencyToolSpec<typeof enrolContactsShape> = {
           (senderName
             ? 'signed in the name of the person you are helping, as the Enrol button signs them.'
             : 'unsigned, because the person you are helping has no name on their account.')
+    // Only here: a model never rewords drafts stored queued (`enrolCampaign`), and a dry run writes none.
+    const polishedWords = r.polished > 0
+      ? `The assistant reworded the opener for ${r.polished} of them; each card on /approvals says so and can show ` +
+        'what changed from the template. '
+      : ''
     return ok(
       data,
       bounded([
         `Enrolled “${campaign.name}” (${campaign.channel}): ${wrote} ${skippedSaid}`,
         ...skipLines,
         'The send path refuses anyone on the suppression list when a draft would be sent — enrolment does not read it, on purpose.',
-        `${truncatedWords}${approvalWords}${inactive}${ENROL_NOTHING_SENT}`,
+        `${polishedWords}${truncatedWords}${approvalWords}${inactive}${ENROL_NOTHING_SENT}`,
       ]),
     )
   },

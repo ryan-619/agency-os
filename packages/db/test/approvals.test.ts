@@ -398,6 +398,64 @@ describe('the approval queue', () => {
     })
   })
 
+  // Review, 2026-10-16: a delete_memory card carries one person's memory, word for word. /approvals listed
+  // it to the whole org and any member could approve it — a teammate forgetting a memory not theirs.
+  describe('a card only its asker decides (0030)', () => {
+    let teammate: string
+    beforeAll(async () => {
+      const [u] = await db
+        .insert(schema.users)
+        .values({ orgId, email: 'teammate@agency.test', role: 'member' })
+        .returning({ id: schema.users.id })
+      teammate = u!.id
+    })
+    const forget = () =>
+      request({ toolName: 'mcp__agency__delete_memory', payload: { text: 'Dr Kumar reads WhatsApp after 6pm' } })
+
+    it('is listed to the person whose chat asked, and to nobody else', async () => {
+      const card = await ensureApproval(db, forget())
+      seq += 1
+      const shared = await ensureApproval(db, request())
+      const theirs = (await pendingApprovals(db, orgId, 100, userId)).map((r) => r.id)
+      expect(theirs).toEqual(expect.arrayContaining([card.id, shared.id]))
+      const mine = (await pendingApprovals(db, orgId, 100, teammate)).map((r) => r.id)
+      expect(mine).toContain(shared.id)
+      expect(mine).not.toContain(card.id)
+      // Unscoped, as the digest's count and the worker read it, the card is still pending.
+      expect((await pendingApprovals(db, orgId)).map((r) => r.id)).toContain(card.id)
+    })
+
+    it('refuses a teammate’s decision, leaving it pending, and takes the asker’s', async () => {
+      const card = await ensureApproval(db, forget())
+      const refused = await decideApproval(db, { orgId, id: card.id, decision: 'approved', decidedBy: teammate })
+      expect(refused).toEqual({ ok: false, reason: 'not_the_asker' })
+      expect((await readApproval(db, orgId, card.id))?.status).toBe('pending')
+      const decided = await decideApproval(db, { orgId, id: card.id, decision: 'denied', decidedBy: userId })
+      expect(decided.ok && decided.row.decidedBy).toBe(userId)
+    })
+
+    it('is not the asker’s to decide in another person’s chat either — the session names who asked', async () => {
+      const [theirs] = await db
+        .insert(schema.chatSessions)
+        .values({ orgId, userId: teammate })
+        .returning({ id: schema.chatSessions.id })
+      const card = await ensureApproval(db, { ...forget(), chatSessionId: theirs!.id })
+      expect(await decideApproval(db, { orgId, id: card.id, decision: 'approved', decidedBy: userId })).toEqual({
+        ok: false,
+        reason: 'not_the_asker',
+      })
+      expect((await pendingApprovals(db, orgId, 100, userId)).map((r) => r.id)).not.toContain(card.id)
+      expect((await pendingApprovals(db, orgId, 100, teammate)).map((r) => r.id)).toContain(card.id)
+      expect((await decideApproval(db, { orgId, id: card.id, decision: 'approved', decidedBy: teammate })).ok).toBe(true)
+    })
+
+    it('leaves every other card any member’s to decide', async () => {
+      const card = await ensureApproval(db, request())
+      const decided = await decideApproval(db, { orgId, id: card.id, decision: 'approved', decidedBy: teammate })
+      expect(decided.ok).toBe(true)
+    })
+  })
+
   describe('the audit log', () => {
     it('records a tool call without being able to rewrite it afterwards', async () => {
       await appendAudit(db, {

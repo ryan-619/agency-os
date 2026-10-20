@@ -654,12 +654,30 @@ describe('the campaign tools', () => {
         signals.push(signal)
         return { ...d, body: `${d.body}\n\nPolished by the model.` }
       }
-      await run(enrolContacts, { campaignId: id }, { refineOpener })
+      const out = await run(enrolContacts, { campaignId: id }, { refineOpener })
       const rows = await outbound()
       expect(rows).toHaveLength(1)
       expect(rows[0]!.body).toMatch(/Polished by the model\.$/)
       expect(signals).toHaveLength(1)
       expect(signals[0]!.aborted).toBe(false)
+      // 0031: the count, and one clause saying each card shows what changed — the template is kept beside it.
+      if (!out.ok) throw new Error(out.message)
+      expect(out.data).toMatchObject({ polished: 1 })
+      expect(summaryOf(out)).toContain(
+        'The assistant reworded the opener for 1 of them; each card on /approvals says so and can show what changed from the template.',
+      )
+      expect(await db.select().from(schema.draftOriginals)).toHaveLength(1)
+    })
+
+    it('says nothing of a rewording when the model hands the template back unchanged', async () => {
+      const id = await campaign({ name: 'Q4 security gaps' })
+      await scan()
+      await contact()
+      const out = await run(enrolContacts, { campaignId: id }, { refineOpener: async (d) => ({ ...d }) })
+      if (!out.ok) throw new Error(out.message)
+      expect(out.data).toMatchObject({ polished: 0 })
+      expect(summaryOf(out)).not.toContain('reworded')
+      expect(await db.select().from(schema.draftOriginals)).toEqual([])
     })
 
     it('writes awaiting_approval drafts into a supervised campaign — the rows the Enrol button writes', async () => {

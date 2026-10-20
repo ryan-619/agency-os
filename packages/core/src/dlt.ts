@@ -424,6 +424,17 @@ function smuggledRuns(text: string): readonly SmuggledRun[] {
   return runs
 }
 
+/**
+ * Whether `text` carries a link the template rule would refuse in a plain
+ * slot: a scheme, `www.`, a bare host on the listed TLDs (a company's
+ * domain), or any host with a path (every shortener). The same runs, read
+ * the same way — a saved memory (0030) is refused one through this, so the
+ * two can never disagree about what a link is. No behaviour change here.
+ */
+export function textHasLink(text: string): boolean {
+  return smuggledRuns(text).some((r) => r.kind === 'link')
+}
+
 /** The words for a slot that put one in the message. Never the value: it may be a person's name. */
 const SMUGGLED_WORDS: Readonly<Record<Smuggled, string>> = {
   link:

@@ -407,6 +407,13 @@ textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3
   border: 1px solid var(--line); border-radius: 6px; font-size: 12px;
   max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-word;
 }
+/* 0031: what the assistant changed in an opener, on /approvals — words, never colour alone. */
+.polish-diff del { text-decoration: line-through; background: color-mix(in srgb, var(--warn) 18%, transparent); }
+.polish-diff ins { text-decoration: underline; background: color-mix(in srgb, var(--ok) 18%, transparent); }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 .research { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
 .research li { padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--panel); }
 .research-claim { font-size: 13.5px; }

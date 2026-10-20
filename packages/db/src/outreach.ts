@@ -96,12 +96,23 @@ export interface MessageProvider {
   readonly channels: readonly Channel[]
   /**
    * Log in and out again, sending nothing, where the transport can: the
-   * worker asks at boot and every half hour until it answers, so a refused
-   * login is said in the log and on the dashboard before an approved message
-   * fails on it (2026-10-08: a username typed wrongly would have failed the
-   * first send of the morning). Throws what the transport threw.
+   * worker asks at boot and again until it answers — every five minutes
+   * while the login is refused, when the sender holds email on it — so a
+   * refused login is said in the log and on the dashboard before an approved
+   * message depends on it (2026-10-08: a username typed wrongly would have
+   * failed the first send of the morning). Throws what the transport threw.
    */
   verify?(): Promise<void>
+  /**
+   * Whether a failure `send` threw was the server refusing this provider's
+   * LOGIN (2026-10-16) — answered before any message is offered, so it
+   * proves the message was NOT accepted. `dispatchTouch` then puts the row
+   * back exactly as it was before the claim and throws `SendHeldError`,
+   * where any other failure is left `failed` for a person to draft again:
+   * a refused login fails every message behind it, and none of them is a
+   * message that might have gone. Absent answers no for every failure.
+   */
+  loginRefused?(err: unknown): boolean
   send(message: {
     readonly to: string
     readonly subject: string
@@ -124,6 +135,44 @@ export interface MessageProvider {
      */
     readonly template?: MessageTemplateRegistration
   }): Promise<{ readonly providerId: string }>
+}
+
+/**
+ * A message the provider's server refused at its LOGIN, put back where it
+ * was (2026-10-16).
+ *
+ * On 2026-10-16 Gmail refused the operator's mailbox login for hours (SMTP
+ * 534, IMAP AUTHENTICATIONFAILED). Every approved email the tick picked up
+ * then would have failed at the login and been left `failed`, which nothing
+ * retries — a person drafting each one again. A login is refused before any
+ * message is offered, so the message was provably not accepted, and the
+ * honest state is the one it was in before the claim: `approved` or
+ * `queued`, with no refusal code, its `scheduled_for`, recipient and error
+ * as they were, and no `send.failed` row. It waits there until the login
+ * works.
+ *
+ * The message is a fixed sentence; the transport's error rides along as
+ * `providerError` for a caller to read its CODES from, and is never to be
+ * logged whole — a server's reply can quote a sign-in URL carrying a token,
+ * or a username typed where a password belonged.
+ */
+export class SendHeldError extends Error {
+  override readonly name = 'SendHeldError'
+  readonly why = 'login_refused' as const
+  /** The provider's name (`smtp`), never its host or user. */
+  readonly provider: string
+  /**
+   * What the transport threw. Read for its codes only — and NOT enumerable,
+   * so a logger that serialises this error's fields, or a spread of it,
+   * never carries the server's reply.
+   */
+  declare readonly providerError: unknown
+
+  constructor(provider: string, providerError: unknown) {
+    super('The mail server refused the login, so nothing was offered to it; the message is back where it was.')
+    this.provider = provider
+    Object.defineProperty(this, 'providerError', { value: providerError, enumerable: false })
+  }
 }
 
 /** What a provider is told about the template a message was rendered from (0019). */
@@ -300,7 +349,10 @@ export async function sendOne(
  * Every path leaves the row in a terminal, explained state. That is what lets
  * anyone answer "why did a campaign of 40 send 12?" — a refusal that left no
  * trace would make the send path silently lossy, which is the failure mode
- * that destroys trust in an outreach tool.
+ * that destroys trust in an outreach tool. One exception, because nothing
+ * happened to the message: a provider whose server refused its LOGIN
+ * (`MessageProvider.loginRefused`) gets the row put back as it was, and the
+ * caller a `SendHeldError` (2026-10-16).
  */
 export async function dispatchTouch(
   db: AgencyDb,
@@ -524,6 +576,21 @@ export async function dispatchTouch(
     })
     providerId = sent.providerId
   } catch (err) {
+    // A refused LOGIN (2026-10-16) is not a message that failed: nothing was
+    // offered to the server, so the row goes back to the status it was
+    // handed in — only the claim is undone, every other column is as the
+    // tick found it — and the caller is told with `SendHeldError`. Not
+    // `settle`: that is for a message that ENDED, and for an answer to a
+    // reply it would put the reply's pause back, while this answer is still
+    // on its way. Matched only while this dispatch's claim stands, so a row
+    // somebody else settled meanwhile is left as it is.
+    if (provider.loginRefused?.(err) === true) {
+      await db
+        .update(schema.touches)
+        .set({ status: touch.status })
+        .where(and(eq(schema.touches.id, touch.id), eq(schema.touches.status, 'sending')))
+      throw new SendHeldError(provider.name, err)
+    }
     // A provider failure is NOT a refusal — the rules said yes and the
     // transport did not work, which is a thing to retry. The distinction is
     // why `error` and `refusal_code` are separate columns.

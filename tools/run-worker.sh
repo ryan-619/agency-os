@@ -42,6 +42,11 @@
 #   ./tools/run-worker.sh --google        ask only for the Google API key that
 #                                         finds businesses on Google Maps and
 #                                         measures sites with PageSpeed, then run
+#   ./tools/run-worker.sh --connectors    set up the connectors instead of running:
+#                                         install the catalog's servers, paste each
+#                                         key at a hidden prompt, test and enable
+#                                         them through a worker running here, and
+#                                         let the read-only ones run without asking
 #   ./tools/run-worker.sh --forget        delete the saved answers and stop
 #
 # Every credential is read at a HIDDEN prompt into this process's environment
@@ -73,8 +78,9 @@ case "${1:-}" in
   --google) MODE=google ;;
   --smtp) MODE=smtp ;;
   --gmail) MODE=gmail ;;
+  --connectors) MODE=connectors ;;
   --forget) MODE=forget ;;
-  *) echo "usage: $0 [--reconfigure | --imap | --smtp | --gmail | --secrets-key | --ai | --slack | --google | --forget]" >&2; exit 2 ;;
+  *) echo "usage: $0 [--reconfigure | --imap | --smtp | --gmail | --secrets-key | --ai | --slack | --google | --connectors | --forget]" >&2; exit 2 ;;
 esac
 
 # ── The Keychain (macOS only) ──────────────────────────────────────────────
@@ -155,8 +161,10 @@ done
 # holds, leaving it running with no tunnel and chat on the site down. So a run
 # refuses first, before it builds, asks or touches anything, while either of
 # the worker's ports answers. --forget changes only the Keychain, and may run
-# beside a worker. The probe is a subshell: a failed connect cannot end this one.
-if [ "$MODE" != forget ]; then
+# beside a worker; --connectors starts no worker and stops no tunnel, and runs
+# BESIDE one on purpose — its test is that worker's Test connection. The probe
+# is a subshell: a failed connect cannot end this one.
+if [ "$MODE" != forget ] && [ "$MODE" != connectors ]; then
   for port in "${AGENT_PORT:-3001}" "$(( ${AGENT_PORT:-3001} + 1 ))"; do
     if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
       echo "Port $port on this machine is already in use — a worker is most likely running here already." >&2
@@ -170,8 +178,9 @@ fi
 # shut is not lost — it goes, re-checked against every rule, when the worker
 # next runs — but it goes late. -i (no idle sleep) and -s (no system sleep on
 # power); the display may still sleep. Closing the lid on battery still
-# sleeps the machine.
-if [ "$(uname -s)" = Darwin ] && command -v caffeinate >/dev/null 2>&1 && [ -z "${AGENCY_CAFFEINATED:-}" ]; then
+# sleeps the machine. --connectors runs nothing that waits, so it is left out.
+if [ "$MODE" != connectors ] && [ "$(uname -s)" = Darwin ] && command -v caffeinate >/dev/null 2>&1 \
+  && [ -z "${AGENCY_CAFFEINATED:-}" ]; then
   # ${1+"$@"}, not "$@": macOS's bash 3.2 calls an empty "$@" unbound under set -u.
   AGENCY_CAFFEINATED=1 exec caffeinate -is "$SELF" ${1+"$@"}
 fi
@@ -183,6 +192,45 @@ fi
 # build and everything it runs see none of them (review round 9, [9]).
 echo "Building the packages…"
 node_modules/.bin/tsc --build
+
+# ── --connectors: every connector's key, from this terminal ──────────────────
+# Settings → Connectors is one server at a time, by hand: Install, paste the
+# key, Test connection, Enable, "Runs without asking". This does all of it for
+# the catalog's servers (tools/connector-keys.ts, through the writers those
+# buttons use, audited in an owner's name) and leaves a person the one step
+# only a person can do: copy each key from the provider's own page, which it
+# opens, and paste it at a hidden prompt. That prompt is the TypeScript
+# entry's own, on the terminal: a key never passes through this shell, an
+# argument list or an environment, and reaches the database only encrypted
+# under SECRETS_KEY. It needs three answers saved here before — the database,
+# SECRETS_KEY (which --secrets-key takes) and, for the test, the chat token —
+# asks for none of them again, and hands over those three alone: no mailbox
+# password or Anthropic key is in its environment. Nothing else saved is read.
+if [ "$MODE" = connectors ]; then
+  if ! have_keychain; then
+    echo "--connectors reads the answers this script saved in a Mac's Keychain, and this machine has none." >&2
+    exit 1
+  fi
+  if ! CONNECTOR_DB=$(kc_get DATABASE_URL); then
+    echo "No answers are saved in your Keychain yet. Run '$0' once and let it remember them," >&2
+    echo "then run '$0 --connectors' again. Nothing was changed." >&2
+    exit 1
+  fi
+  case "$CONNECTOR_DB" in
+    postgres://*|postgresql://*) ;;
+    *) echo "The saved DATABASE_URL does not look like a postgres:// connection string. Stopping." >&2; exit 1 ;;
+  esac
+  if ! CONNECTOR_KEY=$(kc_get SECRETS_KEY); then
+    echo "No SECRETS_KEY is saved, so a connector's key cannot be stored encrypted." >&2
+    echo "Run '$0 --secrets-key' with the value Vercel holds, then run this again. Nothing was changed." >&2
+    exit 1
+  fi
+  # Without it the test waits for a worker started with chat on, and says so.
+  CONNECTOR_TOKEN=$(kc_get AGENT_INTERNAL_TOKEN) || CONNECTOR_TOKEN=""
+  DATABASE_URL="$CONNECTOR_DB" SECRETS_KEY="$CONNECTOR_KEY" AGENT_INTERNAL_TOKEN="$CONNECTOR_TOKEN" \
+    AGENT_PORT="${AGENT_PORT:-3001}" \
+    exec node_modules/.bin/tsx tools/connector-keys.ts
+fi
 
 # ── Read what was saved, or ask ──────────────────────────────────────────────
 LOADED="no"

@@ -337,6 +337,11 @@ function deletedOfAsked(c: Ctx, one: string, many: string): string {
   )
 }
 
+/** Whose memory a row is about: its subject, a teammate — named, or "the person whose chat it was". */
+function memoryOwner(c: Ctx): string {
+  return (c.row.subjectType === 'user' ? c.person(c.row.subjectId) : null) ?? 'the person whose chat it was'
+}
+
 function exported(c: Ctx, what: string): string {
   const rows = num(c.d, 'rows')
   return `downloaded ${what} as CSV${rows !== null ? ` (${plural(rows, 'row')})` : ''}`
@@ -948,6 +953,13 @@ const SENTENCES: Readonly<Record<string, Template>> = {
     const what = kind === 'call' || kind === 'visit' ? `${kind} task` : 'task'
     return `deleted a ${what}${c.hasCo ? ` for ${c.co}` : ''}, as a person approved`
   },
+  // Operator memory (0030): ids and counts only — a memory's words are never in the log.
+  'agent.remember': (c) => {
+    const chars = num(c.d, 'chars')
+    if (flag(c.d, 'alreadySaved') === true) return 'was asked to remember something the person had already saved; nothing changed'
+    return `saved a memory for the person whose chat it was, in their own words${chars !== null ? ` (${plural(chars, 'character')})` : ''}; nothing was sent`
+  },
+  'agent.delete_memory': () => 'deleted a saved memory of the person whose chat it was, as a person approved',
   'agent.edit_draft': (c) => {
     if (flag(c.d, 'edited') !== true) return 'tried to rewrite an email draft, and nothing was changed'
     return flag(c.d, 'reapprove')
@@ -1361,6 +1373,21 @@ const SENTENCES: Readonly<Record<string, Template>> = {
     const at = matching(c.d, 'at', /^([01][0-9]|2[0-3]):[0-5][0-9]$/)
     const zone = matching(c.d, 'timeZone', /^[A-Za-z0-9_+/-]{1,64}$/)
     return `switched the morning brief on${at ? `, every day at ${at}${zone ? ` (${zone})` : ''}` : ''}, running in their name`
+  },
+  // A person's own memories (0030): where it came from and its length, never the words.
+  // The subject is the memory's person, who is the author whoever the actor is.
+  'assistant.memory_saved': (c) => {
+    const chars = num(c.d, 'chars')
+    const size = chars !== null ? ` (${plural(chars, 'character')})` : ''
+    const source = word(c.d, 'source')
+    if (c.row.actor === 'agent') {
+      return `saved a memory in a chat for ${memoryOwner(c)}, in their own words${size}`
+    }
+    return `saved a memory for their own chats${source === 'settings' ? ' on Settings → Assistant' : ''}${size}`
+  },
+  'assistant.memory_deleted': (c) => {
+    if (c.row.actor === 'agent') return `deleted a saved memory of ${memoryOwner(c)} from a chat, as a person approved`
+    return `deleted one of their own saved memories${word(c.d, 'via') === 'settings' ? ' on Settings → Assistant' : ''}`
   },
   'assistant.brief_requested': () => 'asked for a morning brief now; the worker starts it at its next look',
   'assistant.brief_started': (c) => {

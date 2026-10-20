@@ -58,7 +58,13 @@
  *    answers — a new Google app password, saved without the spaces Google
  *    shows it with — and keeps every other saved answer as it was;
  *  - Neon's pooled endpoint is refused, saved or not;
- *  - `--forget` removes every saved answer.
+ *  - `--forget` removes every saved answer;
+ *  - `--connectors` (2026-10-16) builds, then starts tools/connector-keys.ts
+ *    with the three saved answers it needs in its ENVIRONMENT and no other —
+ *    no mailbox password, no Anthropic key — asks nothing itself, runs beside
+ *    a live worker (its test is that worker's), keeps the Mac awake for
+ *    nothing, and refuses without a saved SECRETS_KEY, naming --secrets-key.
+ *    The connector work itself is pinned in connector-keys.test.ts.
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
@@ -740,6 +746,119 @@ describe('tools/run-worker.sh', () => {
       expect(saved('DATABASE_URL')).toBe(DB)
     },
   )
+})
+
+// ---------------------------------------------------------------------------
+// --connectors: every connector's key, from this terminal (2026-10-16)
+// ---------------------------------------------------------------------------
+
+describe('tools/run-worker.sh --connectors', () => {
+  const saveAll = () => {
+    save('DATABASE_URL', DB)
+    save('SECRETS_KEY', SECRETS_KEY)
+    save('AGENT_INTERNAL_TOKEN', CHAT_TOKEN)
+    // Saved answers --connectors has no use for, and must not hand over.
+    save('SMTP_PASSWORD', SMTP_PASSWORD)
+    save('IMAP_PASSWORD', IMAP_PASSWORD)
+    save('ANTHROPIC_API_KEY', ANTHROPIC_KEY)
+    save('UNSUBSCRIBE_SECRET', UNSUB)
+  }
+
+  it('builds, then hands tools/connector-keys.ts the three answers it needs — in its environment, never on an argument list — and no others', () => {
+    saveAll()
+    const r = run(layout(), ['--connectors'])
+    expect(r.status, r.stderr).toBe(0)
+    const c = calls()
+    expect(c.map((x) => x.argv)).toEqual(['tsc --build', 'tsx tools/connector-keys.ts'])
+    expect(npxRan()).toBe(false)
+    for (const name of CREDENTIALS) expect(c[0]!.env[name], name).toBeUndefined()
+    const entry = c[1]!.env
+    expect(entry.DATABASE_URL).toBe(DB)
+    expect(entry.SECRETS_KEY).toBe(SECRETS_KEY)
+    expect(entry.AGENT_INTERNAL_TOKEN).toBe(CHAT_TOKEN)
+    expect(entry.AGENT_PORT).toBe(AGENT_PORT)
+    for (const name of ['SMTP_PASSWORD', 'IMAP_PASSWORD', 'ANTHROPIC_API_KEY', 'UNSUBSCRIBE_SECRET', 'SLACK_WEBHOOK_URL']) {
+      expect(entry[name], name).toBeUndefined()
+    }
+    // No worker was started, and nothing was asked here.
+    expect(r.stdout).not.toContain('What this worker will and will not do')
+    const argvs = [...c.map((x) => x.argv), readFileSync(join(logs, 'security-argv'), 'utf8')].join('\n')
+    for (const secret of [DB, 'db-password-never-in-argv-77', SECRETS_KEY, CHAT_TOKEN, SMTP_PASSWORD, ANTHROPIC_KEY]) {
+      expect(argvs).not.toContain(secret)
+      expect(r.stdout + r.stderr).not.toContain(secret)
+    }
+    // Nothing saved was changed.
+    expect(saved('SMTP_PASSWORD')).toBe(SMTP_PASSWORD)
+    expect(saved('SECRETS_KEY')).toBe(SECRETS_KEY)
+  })
+
+  it('runs beside a live worker — its test is that worker’s — and keeps the Mac awake for nothing', async () => {
+    saveAll()
+    stub('caffeinate', 'printf "ran\\n" >> "$LOGS/caffeinate"; shift; exec "$@"')
+    const health = createServer().listen(Number(AGENT_PORT), '127.0.0.1')
+    const api = createServer().listen(Number(API_PORT), '127.0.0.1')
+    await Promise.all([once(health, 'listening'), once(api, 'listening')])
+    try {
+      const r = run(layout(), ['--connectors'])
+      expect(r.status, r.stderr).toBe(0)
+      expect(r.stderr).not.toContain('already in use')
+      expect(calls().map((x) => x.argv)).toEqual(['tsc --build', 'tsx tools/connector-keys.ts'])
+      expect(existsSync(join(logs, 'caffeinate'))).toBe(false)
+    } finally {
+      health.close()
+      api.close()
+    }
+  })
+
+  it('without a saved chat token it still runs, and the entry is told there is none', () => {
+    save('DATABASE_URL', DB)
+    save('SECRETS_KEY', SECRETS_KEY)
+    const r = run(layout(), ['--connectors'])
+    expect(r.status, r.stderr).toBe(0)
+    expect(calls()[1]!.env.AGENT_INTERNAL_TOKEN).toBe('')
+  })
+
+  it('refuses without a saved SECRETS_KEY, naming --secrets-key, and starts nothing', () => {
+    save('DATABASE_URL', DB)
+    save('AGENT_INTERNAL_TOKEN', CHAT_TOKEN)
+    const r = run(layout(), ['--connectors'])
+    expect(r.status).toBe(1)
+    expect(r.stderr).toContain('No SECRETS_KEY is saved')
+    expect(r.stderr).toContain('--secrets-key')
+    expect(calls().map((x) => x.argv)).toEqual(['tsc --build'])
+    expect(r.stdout + r.stderr).not.toContain('db-password-never-in-argv-77')
+  })
+
+  it('refuses with nothing saved, and off a Mac, asking nothing', () => {
+    let r = run(layout(), ['--connectors'])
+    expect(r.status).toBe(1)
+    expect(r.stderr).toContain('No answers are saved in your Keychain yet')
+    expect(calls().map((x) => x.argv)).toEqual(['tsc --build'])
+
+    rmSync(join(logs, 'run'))
+    saveAll()
+    stub('uname', 'echo Linux')
+    r = run(layout(), ['--connectors'])
+    expect(r.status).toBe(1)
+    expect(r.stderr).toContain("saved in a Mac's Keychain")
+    expect(calls().map((x) => x.argv)).toEqual(['tsc --build'])
+  })
+
+  it('refuses a saved DATABASE_URL that is not a postgres:// string, printing none of it', () => {
+    save('DATABASE_URL', 'mysql://root:not-postgres-secret@db.example.com/x')
+    save('SECRETS_KEY', SECRETS_KEY)
+    const r = run(layout(), ['--connectors'])
+    expect(r.status).toBe(1)
+    expect(r.stderr).toContain('postgres://')
+    expect(r.stdout + r.stderr).not.toContain('not-postgres-secret')
+    expect(calls().map((x) => x.argv)).toEqual(['tsc --build'])
+  })
+
+  it('is in the usage line', () => {
+    const r = run(layout(), ['--nope'])
+    expect(r.status).toBe(2)
+    expect(r.stderr).toContain('--connectors')
+  })
 })
 
 // ---------------------------------------------------------------------------

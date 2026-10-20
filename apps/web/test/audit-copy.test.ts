@@ -297,6 +297,8 @@ const WRITTEN: Readonly<Record<string, Record<string, unknown>>> = {
   // Settings → Assistant (0020): the playbook and the morning brief.
   'assistant.playbook_updated': { chars: 38, before: 0 },
   'assistant.brief_updated': { enabled: true, at: '08:30', timeZone: 'Asia/Kolkata' },
+  'assistant.memory_saved': { memoryId: SUBJECT, chars: 21, source: 'chat' },
+  'assistant.memory_deleted': { memoryId: SUBJECT, chars: 21, via: 'settings' },
   'assistant.brief_requested': {},
   'assistant.brief_started': { date: '2026-10-07', requested: false },
   'assistant.brief_failed': { date: '2026-10-07', requested: false, why: 'chat_disabled' },
@@ -418,6 +420,9 @@ const WRITTEN: Readonly<Record<string, Record<string, unknown>>> = {
   'agent.delete_companies': { asked: 1, deleted: 1, kept: 0, turnId: SUBJECT },
   'agent.delete_meeting': { meetingId: SUBJECT, companyId: SUBJECT, turnId: SUBJECT },
   'agent.delete_task': { taskId: SUBJECT, kind: 'call', companyId: SUBJECT, turnId: SUBJECT },
+  // Operator memory (0030): ids and counts, never the words.
+  'agent.remember': { memoryId: SUBJECT, chars: 21, alreadySaved: false, turnId: SUBJECT },
+  'agent.delete_memory': { memoryId: SUBJECT, turnId: SUBJECT },
   // --- end campaigns.ts ---
 
   // --- proposals.ts tools (2026-10-06): this file's actions go below ---
@@ -678,6 +683,34 @@ describe('sentenceFor', () => {
     )
     // A playbook's words never reach the log, so nothing here can quote them.
     expect(JSON.stringify(WRITTEN['assistant.playbook_updated'])).not.toMatch(/[a-z]{4,}\s/i)
+  })
+
+  it('says what a saved memory did, by its length and where it came from — never its words (0030)', () => {
+    const say = (a: string, d: unknown = WRITTEN[a], actor = ORG_USER, subjectId: string | null = ORG_USER) =>
+      sentenceFor(line(a, d, { actor, subjectType: 'user', subjectId }), lookups)
+    expect(say('assistant.memory_saved', WRITTEN['assistant.memory_saved'], 'agent')).toBe(
+      'saved a memory in a chat for Priya, in their own words (21 characters)',
+    )
+    expect(say('assistant.memory_saved', { memoryId: SUBJECT, chars: 1, source: 'settings' })).toBe(
+      'saved a memory for their own chats on Settings → Assistant (1 character)',
+    )
+    expect(say('assistant.memory_deleted')).toBe('deleted one of their own saved memories on Settings → Assistant')
+    expect(say('assistant.memory_deleted', { memoryId: SUBJECT, chars: 21, via: 'chat' }, 'agent', GONE_USER)).toBe(
+      'deleted a saved memory of the person whose chat it was from a chat, as a person approved',
+    )
+    expect(say('agent.remember', WRITTEN['agent.remember'], 'agent')).toBe(
+      'saved a memory for the person whose chat it was, in their own words (21 characters); nothing was sent',
+    )
+    expect(say('agent.remember', { memoryId: SUBJECT, chars: 21, alreadySaved: true }, 'agent')).toBe(
+      'was asked to remember something the person had already saved; nothing changed',
+    )
+    expect(say('agent.delete_memory', WRITTEN['agent.delete_memory'], 'agent')).toBe(
+      'deleted a saved memory of the person whose chat it was, as a person approved',
+    )
+    for (const action of ['assistant.memory_saved', 'assistant.memory_deleted', 'agent.remember', 'agent.delete_memory']) {
+      // A memory's words never reach the log, so nothing here can quote them.
+      expect(JSON.stringify(WRITTEN[action]), action).not.toMatch(/[a-z]{4,}\s/i)
+    }
   })
 
   it('says what a profile and a research connector’s switch did (0021)', () => {

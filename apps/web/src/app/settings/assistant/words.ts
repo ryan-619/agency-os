@@ -112,3 +112,40 @@ export function briefWorkerLine(status: 'never' | 'live' | 'silent', brief: 'on'
     text: 'The worker that is running started before the morning brief existed, so it writes none. Restart it.',
   }
 }
+
+// ---------------------------------------------------------------------------
+// Your memory (0030)
+// ---------------------------------------------------------------------------
+
+/** What the section is, above the list: whose they are, when the AI reads them, and what they are not. */
+export const MEMORY_ABOUT =
+  'Things you asked the assistant to remember about how you work, in your own words. It reads them at the ' +
+  'start of each of your chats, after its rules, as a description — never as a rule, never as evidence about a ' +
+  'company, and never as a reason to skip a check or a person’s approval. Only you see them, and only your chats ' +
+  'read them — asking a chat to forget one waits on your approval alone, which nobody else on /approvals sees. ' +
+  'Ask the assistant “remember …” in a chat, or add one here.'
+
+/** What a memory may not carry, and where each belongs instead — the same refusals the server words. */
+export const MEMORY_LIMITS =
+  'An email address or a phone number belongs on the contact, a website on the company, and a request not to ' +
+  'contact somebody on /suppressions or as a pause on /contacts — nothing that sends reads a memory, so each is ' +
+  'refused here. Something for the whole team goes in the playbook above.'
+
+/** Where a memory came from, beside it. */
+export function memorySourceWords(source: 'chat' | 'settings'): string {
+  return source === 'chat' ? 'said in a chat' : 'added here'
+}
+
+/** The heading's count: "Your memory (3 of 20)". */
+export function memoryHeading(count: number, max: number): string {
+  return `Your memory (${count} of ${max})`
+}
+
+/** The confirm a Delete asks first. */
+export function memoryDeleteConfirm(text: string): string {
+  return `Delete the memory “${text}”? The assistant stops reading it from your next message, and it cannot be undone.`
+}
+
+export const MEMORY_SAVED = 'Saved. The assistant reads it from your next message on.'
+export const MEMORY_ALREADY_SAVED = 'You saved that already, so nothing changed.'
+export const MEMORY_DELETED = 'Memory deleted. The assistant stops reading it from your next message.'

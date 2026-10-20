@@ -932,6 +932,27 @@ export const assistantSettings = pgTable(
 )
 
 /**
+ * What a person asked the assistant to remember (0030), in their own words,
+ * for their own chats. Inserted and deleted, never updated — `updatedAt` is
+ * the house column every business table carries, and nothing writes it.
+ */
+export const assistantMemories = pgTable(
+  'assistant_memories',
+  {
+    id: id(),
+    orgId: uuid('org_id').notNull().references(() => orgs.id, { onDelete: 'cascade' }),
+    /** Whose chats read it. Same-org composite FK to users (id, org_id), CASCADE — owned by 0030. */
+    userId: uuid('user_id').notNull(),
+    /** One line, trimmed, 6–240 code points, by CHECK; what else it may not carry is core's `memoryTextProblem`. */
+    text: text('text').notNull(),
+    /** 'chat' (their words, quoted by `remember`) or 'settings' (typed on the page), by CHECK. */
+    source: text('source').notNull(),
+    ...timestamps,
+  },
+  (t) => [uniqueIndex('assistant_memories_one_wording').on(t.orgId, t.userId, sql`lower(${t.text})`)],
+)
+
+/**
  * What the agency sells (0022): a name, a price range and the NEEDS it answers
  * (`NEED_KEYS` in packages/core). Prices are whole units of `currency`.
  */
@@ -1174,6 +1195,28 @@ export const replySuggestions = pgTable(
     ...timestamps,
   },
   (t) => [uniqueIndex('reply_suggestions_one_per_reply').on(t.touchId)],
+)
+
+/**
+ * The template an enrolment opener was written from, beside the words the
+ * assistant put in its place (0031) — one row per reworded draft, written in
+ * the draft's own transaction. Display-only: /approvals reads it, and the
+ * send path, search, exports and Slack never do.
+ */
+export const draftOriginals = pgTable(
+  'draft_originals',
+  {
+    id: id(),
+    orgId: uuid('org_id').notNull().references(() => orgs.id, { onDelete: 'cascade' }),
+    /** Same-org composite FK to touches (id, org_id), CASCADE — owned by 0031. */
+    touchId: uuid('touch_id').notNull(),
+    /** What `draftOpener` wrote. 1–4000 code points, by CHECK, and never the polished words. */
+    templateBody: text('template_body').notNull(),
+    /** The words as stored at insert; the card compares them with touches.body to say "edited since". */
+    polishedBody: text('polished_body').notNull(),
+    ...timestamps,
+  },
+  (t) => [uniqueIndex('draft_originals_one_per_message').on(t.touchId)],
 )
 
 /**

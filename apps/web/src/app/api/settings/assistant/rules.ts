@@ -50,6 +50,37 @@ export const briefSchema = z.object({
   timeZone: z.string('Choose a time zone.').max(64, 'Choose a time zone such as Asia/Kolkata.'),
 })
 
+/**
+ * A person's own memories (0030): everyone who uses chat keeps their own,
+ * and nobody reads, adds or deletes anybody else's — the routes take the
+ * person from the session, never from the body.
+ */
+export const MEMORY_CAPABILITY = 'chat:use' as const
+
+export function mayKeepOwnMemory(principal: Principal | null | undefined): boolean {
+  return can(principal, MEMORY_CAPABILITY)
+}
+
+/**
+ * The largest body the memory routes read. A memory is at most 240
+ * characters (`MEMORY_TEXT_MAX`), which JSON can spell in six times as many;
+ * anything past this is not a memory.
+ */
+export const MEMORY_MAX_REQUEST_BYTES = 16_000
+
+/**
+ * A memory as typed. What it may carry is `memorySave`'s, which answers each
+ * refusal with a sentence; this only stops a body no memory could be.
+ */
+export const memoryAddSchema = z.object({
+  text: z.string('Send the memory as text.').max(2_000, 'That memory is far too long.'),
+})
+
+/** Delete one: the words the page showed, so a row that changed meanwhile is not deleted unseen. */
+export const memoryDeleteSchema = z.object({
+  expectedText: z.string('Send the words of the memory you are deleting.').max(2_000, 'That memory is far too long.'),
+})
+
 /** A zod failure as one sentence for the person who pressed the button. */
 export function firstIssue(error: z.ZodError): string {
   return error.issues[0]?.message ?? 'That request could not be read.'

@@ -10,6 +10,7 @@
  */
 import { describe, it, expect } from 'vitest'
 import {
+  DECIDED_ONLY_BY_THE_ASKER, DECIDED_ONLY_BY_THE_ASKER_NAMES, decidedOnlyByTheAsker,
   AGENCY_TOOL_NAMES, AGENCY_TOOL_RISK, PERMITTED_TOOLS,
   classifyRisk, parseToolName, runsWithoutApproval, type Risk, type RiskRule,
 } from '../src/risk.js'
@@ -269,8 +270,12 @@ describe('the registry cannot drift from what is reachable', () => {
       expect(runsWithoutApproval(call(`mcp__agency__${read}`)), read).toBe(true)
     }
     // Delete, and what it will not delete (2026-10-15): four carded deletes.
-    expect(AGENCY_TOOL_NAMES).toHaveLength(23 + 26 + 3 + 2 + 5 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 3 + 4)
-    expect(AGENCY_TOOL_NAMES).toHaveLength(77)
+    // Operator memory (0030): an internal write that saves the person's own words, and a carded delete.
+    expect(AGENCY_TOOL_RISK.remember.slice(0, 2)).toEqual(['medium', 'writes_internal_state'])
+    expect(runsWithoutApproval(call('mcp__agency__remember'))).toBe(true)
+    expect(AGENCY_TOOL_RISK.delete_memory.slice(0, 2)).toEqual(['high', 'deletes_records'])
+    expect(AGENCY_TOOL_NAMES).toHaveLength(23 + 26 + 3 + 2 + 5 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 3 + 4 + 2)
+    expect(AGENCY_TOOL_NAMES).toHaveLength(79)
   })
 
   it('never lets a write run without a person: every non-read tool but the scans is medium or high', () => {
@@ -318,7 +323,7 @@ describe('runsWithoutApproval', () => {
   it('keeps a card on exactly the agency tools that reach a person, lift a pause or change how scans are scored', () => {
     const carded = AGENCY_TOOL_NAMES.filter((name) => !runsWithoutApproval(verdictFor(name))).sort()
     expect(carded).toEqual([
-      'activate_icp', 'delete_companies', 'delete_contacts', 'delete_meeting', 'delete_task', 'edit_draft',
+      'activate_icp', 'delete_companies', 'delete_contacts', 'delete_meeting', 'delete_memory', 'delete_task', 'edit_draft',
       'enrol_contacts', 'queue_touch', 'resume_contact', 'set_campaign_steps',
     ])
   })
@@ -331,7 +336,7 @@ describe('runsWithoutApproval', () => {
    */
   it('keeps a card on every delete, under its own rule, at the high tier', () => {
     const deletes = AGENCY_TOOL_NAMES.filter((n) => AGENCY_TOOL_RISK[n][1] === 'deletes_records').sort()
-    expect(deletes).toEqual(['delete_companies', 'delete_contacts', 'delete_meeting', 'delete_task'])
+    expect(deletes).toEqual(['delete_companies', 'delete_contacts', 'delete_meeting', 'delete_memory', 'delete_task'])
     for (const name of deletes) {
       const v = verdictFor(name)
       expect(v, name).toMatchObject({ risk: 'high', rule: 'deletes_records', refuse: false })
@@ -395,5 +400,29 @@ describe('runsWithoutApproval', () => {
     expect(runsWithoutApproval(call('Bash', { command: 'ls' }))).toBe(false)
     expect(runsWithoutApproval(call('mcp__agency__queue_touch', { channel: 'sms', body: 'hi' }))).toBe(false)
     expect(runsWithoutApproval(call('mcp__agency__not_a_real_tool'))).toBe(false)
+  })
+})
+
+// Review, 2026-10-16: a delete_memory card carries one person's memory word for word, and any
+// member could read and approve it on /approvals. It is the asker's alone.
+describe('decidedOnlyByTheAsker', () => {
+  it('names delete_memory, and nothing that is the team’s to decide', () => {
+    expect([...DECIDED_ONLY_BY_THE_ASKER]).toEqual(['delete_memory'])
+    expect(DECIDED_ONLY_BY_THE_ASKER_NAMES).toEqual(['mcp__agency__delete_memory'])
+    expect(decidedOnlyByTheAsker('mcp__agency__delete_memory')).toBe(true)
+    for (const name of ['mcp__agency__delete_contacts', 'mcp__agency__remember', 'mcp__agency__queue_touch']) {
+      expect(decidedOnlyByTheAsker(name), name).toBe(false)
+    }
+    // A connector's tool of the same name is a connector's, and a malformed name is nobody's.
+    expect(decidedOnlyByTheAsker('mcp__notes__delete_memory')).toBe(false)
+    expect(decidedOnlyByTheAsker('delete_memory')).toBe(false)
+    expect(decidedOnlyByTheAsker('')).toBe(false)
+  })
+
+  it('is only ever a carded delete — a card that runs at once has nobody to wait on', () => {
+    for (const name of DECIDED_ONLY_BY_THE_ASKER) {
+      expect(AGENCY_TOOL_RISK[name][1], name).toBe('deletes_records')
+      expect(runsWithoutApproval(classifyRisk({ toolName: `mcp__agency__${name}`, input: {} })), name).toBe(false)
+    }
   })
 })

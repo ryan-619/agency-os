@@ -13,6 +13,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { drizzle } from 'drizzle-orm/pglite'
 import { and, eq } from 'drizzle-orm'
 import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { schema, type AgencyDb, type InboundLog } from '../src/index.js'
 import {
   addSuppression, appendAudit, auditSuppressionAdded, auditSuppressionRemoved, bookInbound,
@@ -219,6 +220,11 @@ describe('a contact’s record and their erasure', () => {
       // The file says what it does not hold.
       expect(r.notIncluded.join(' ')).toMatch(/Chat transcripts/)
       expect(r.notIncluded.join(' ')).toMatch(/Audit log/)
+      // Review, 2026-10-16: a teammate's memory may name the person (0030), and the list said nothing of them.
+      expect(r.notIncluded.join(' ')).toMatch(/saved memories[\s\S]*may name this person[\s\S]*Settings → Assistant/)
+      // The erase dialog says the same, beside it.
+      const dialog = readFileSync(fileURLToPath(new URL('../../../apps/web/src/components/contacts/ledger.tsx', import.meta.url)), 'utf8')
+      expect(dialog).toMatch(/Not scrubbed: chat transcripts and the assistant’s saved memories, which may name them/)
 
       // Nothing of Tom's, anywhere in it.
       const text = JSON.stringify(r)
@@ -386,6 +392,18 @@ describe('a contact’s record and their erasure', () => {
       expect(r).toMatchObject({ ok: true, cancelled: 1 })
       expect(await touch(priyaQueued)).toMatchObject({ status: 'refused', refusalCode: 'consent_revoked', contactId: null })
       expect((await touch(ids.tom.touches[2]!)).status).toBe('awaiting_approval')
+    })
+
+    // 0031: the template a reworded opener was written from is the agency's words, as the outbound body it
+    // sits beside is — no person in it — so an erasure keeps it with that body, and the detail is unchanged.
+    it('keeps a polished draft’s template beside the outbound words it keeps', async () => {
+      await db.insert(schema.draftOriginals).values({ orgId, touchId: priyaQueued, templateBody: 'Hi, the template.', polishedBody: 'A follow-up.' })
+      expect(await erase()).toMatchObject({ ok: true, cancelled: 1 })
+      expect((await touch(priyaQueued)).body).toBe('A follow-up.')
+      const [kept] = await db.select().from(schema.draftOriginals).where(eq(schema.draftOriginals.touchId, priyaQueued))
+      expect(kept).toMatchObject({ templateBody: 'Hi, the template.', polishedBody: 'A follow-up.' })
+      const [row] = await audit('contact.erased')
+      expect(JSON.stringify(row!.detail)).not.toMatch(/template|polish/i)
     })
 
     it('scrubs their calls, and names the carrier recordings a person must delete there', async () => {

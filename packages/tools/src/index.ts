@@ -34,6 +34,7 @@ export {
   deleteContacts, deleteCompanies, deleteMeeting, deleteTask, makeDeleteCompanies, makeDeleteContacts, DELETE_BUDGET_MS,
   DELETE_COMPANIES_PER_CALL, DELETE_COMPANY_PEOPLE_MAX, DELETE_PER_CALL, DELETED_NOT_FILED_AGAIN, type DeleteToolOptions,
 } from './deletes.js'
+export { remember, deleteMemory, MEMORY_CHECK_MS } from './memory.js'
 export { businessFromListing, placesSearchesToday } from './opportunities.js'
 export {
   readPage, findContactDetails, checkContacts, makeReadPage, makeFindContactDetails, makeCheckContacts,
@@ -66,6 +67,7 @@ import { getResearch, recordResearch } from './research.js'
 import { getWhatsWorking } from './insights.js'
 import { checkContacts, findContactDetails, readPage } from './web.js'
 import { deleteCompanies, deleteContacts, deleteMeeting, deleteTask } from './deletes.js'
+import { deleteMemory, remember } from './memory.js'
 
 /**
  * Every tool the `agency` MCP server exposes.
@@ -158,6 +160,8 @@ export const AGENCY_TOOLS: readonly AgencyToolSpec[] = [
   deleteCompanies,
   deleteMeeting,
   deleteTask,
+  remember,
+  deleteMemory,
 ] as unknown as readonly AgencyToolSpec[]
 
 export { AGENCY_TOOL_NAMES }

@@ -671,28 +671,57 @@ export async function drainUnseen(
   return { retryInMs: Math.min(timing.retryMs * 2 ** doublings, timing.refreshMs) }
 }
 
+/** The fix for a refused sign-in when the server says no more than that. */
+const IMAP_AUTH_HINT = 'the mailbox refused IMAP_USER or IMAP_PASSWORD — Google needs the whole address and an app password'
+
+/**
+ * The bracketed response codes a refused sign-in can carry (RFC 5530, and
+ * Gmail's ALERT and WEBALERT), each with its fix (2026-10-16). Only a code
+ * named here is kept as `status`: the text beside it is the server's own,
+ * and Google's carries help URLs — WEBALERT's a sign-in link with a token.
+ */
+const IMAP_STATUS_HINTS: Readonly<Record<string, string>> = {
+  AUTHENTICATIONFAILED: IMAP_AUTH_HINT,
+  ALERT:
+    'the server sent an alert with the refusal — from Google, most often an app password wanted or a sign-in it blocked as unusual: use an app password (./tools/run-worker.sh --gmail), sign in to the mailbox in a browser and confirm it was you (Security → Recent security activity), then restart',
+  WEBALERT:
+    'Google wants the sign-in confirmed in a browser — sign in to the mailbox in a browser and confirm it was you (Security → Recent security activity), then restart',
+  AUTHORIZATIONFAILED: 'the login was accepted but may not open this mailbox — check IMAP_USER names the mailbox itself',
+  EXPIRED: 'the server says the password has expired — make a new app password: ./tools/run-worker.sh --imap',
+  PRIVACYREQUIRED: 'the server wants an encrypted connection first — check IMAP_SECURE and IMAP_PORT (993)',
+  CONTACTADMIN:
+    'the server says to ask its administrator — for Google Workspace, check IMAP is allowed for this user in the Admin console',
+  UNAVAILABLE: 'the server could not check the login just now — it is retried',
+}
+
 /**
  * Why a connection failed, in words that name no value: the error's code
  * (`ENOTFOUND`, `ECONNREFUSED`, imapflow's `NoConnection`), the server's
- * bracketed response code (`AUTHENTICATIONFAILED`), and a hint for the two
+ * bracketed response code (`AUTHENTICATIONFAILED`), and a hint for the ones
  * a person can fix. Never the message, which can quote the host, the user or
  * what the server said back. "Error" alone was every line a mistyped host or
  * a refused password ever produced, for as long as the worker ran.
+ *
+ * A refused sign-in is `authentication_failed`, and since 2026-10-16 its
+ * bracketed code is kept beside it as `status` when it is one this knows —
+ * an app password wanted, a sign-in Google blocked, a server that could not
+ * check just now — each with its own hint.
  */
-export function imapFailure(err: unknown): { reason?: string; hint?: string } {
+export function imapFailure(err: unknown): { reason?: string; status?: string; hint?: string } {
   if (typeof err !== 'object' || err === null) return {}
   const e = err as { code?: unknown; serverResponseCode?: unknown; authenticationFailed?: unknown }
   const token = (v: unknown): string | undefined =>
     typeof v === 'string' && /^[A-Za-z][A-Za-z0-9_]{1,39}$/.test(v) ? v : undefined
-  const reason =
-    e.authenticationFailed === true ? 'authentication_failed' : (token(e.serverResponseCode) ?? token(e.code))
-  if (reason === undefined) return {}
-  if (reason === 'authentication_failed' || reason === 'AUTHENTICATIONFAILED') {
-    return {
-      reason,
-      hint: 'the mailbox refused IMAP_USER or IMAP_PASSWORD — Google needs the whole address and an app password',
-    }
+  if (e.authenticationFailed === true) {
+    const code = token(e.serverResponseCode)
+    const status = code !== undefined && Object.hasOwn(IMAP_STATUS_HINTS, code) ? code : undefined
+    return status !== undefined
+      ? { reason: 'authentication_failed', status, hint: IMAP_STATUS_HINTS[status]! }
+      : { reason: 'authentication_failed', hint: IMAP_AUTH_HINT }
   }
+  const reason = token(e.serverResponseCode) ?? token(e.code)
+  if (reason === undefined) return {}
+  if (reason === 'AUTHENTICATIONFAILED') return { reason, hint: IMAP_AUTH_HINT }
   // macOS answers ENOTFOUND for every name while the machine is offline, and
   // EAI_AGAIN is a resolver that did not answer in time: neither proves the
   // host is wrong, and a laptop reconnecting after sleep must not be told it

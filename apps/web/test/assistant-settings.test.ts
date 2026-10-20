@@ -10,13 +10,19 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { drizzle } from 'drizzle-orm/pglite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { readAssistantSettings, schema, type AgencyDb } from '@agency/db/queries'
+import { memoriesOf, memorySave, readAssistantSettings, schema, type AgencyDb } from '@agency/db/queries'
 import { migratedDb, type TestDb } from '../../../packages/db/test/helpers.js'
 import {
-  ASSISTANT_SAVE_FAULT, briefAnswer, briefRunAnswer, playbookAnswer, type AssistantLog,
+  ASSISTANT_SAVE_FAULT, briefAnswer, briefRunAnswer, memoryAddAnswer, memoryDeleteAnswer, playbookAnswer, type AssistantLog,
 } from '../src/app/api/settings/assistant/outcome'
-import { briefSchema, mayReadAssistant, mayWriteAssistant, playbookSchema } from '../src/app/api/settings/assistant/rules'
-import { PLAYBOOK_OUTLINE, briefStatus, briefWorkerLine } from '../src/app/settings/assistant/words'
+import {
+  MEMORY_MAX_REQUEST_BYTES, briefSchema, mayKeepOwnMemory, mayReadAssistant, mayWriteAssistant, memoryAddSchema, memoryDeleteSchema,
+  playbookSchema,
+} from '../src/app/api/settings/assistant/rules'
+import {
+  MEMORY_ABOUT, MEMORY_DELETED, MEMORY_LIMITS, MEMORY_SAVED, PLAYBOOK_OUTLINE, briefStatus, briefWorkerLine, memoryDeleteConfirm,
+  memoryHeading, memorySourceWords,
+} from '../src/app/settings/assistant/words'
 
 const ORG = '11111111-1111-4111-8111-111111111111'
 
@@ -31,6 +37,19 @@ describe('who may read and change the assistant settings', () => {
     const stranger = { id: 'u3', orgId: ORG, role: 'viewer' as unknown as 'member' }
     expect(mayReadAssistant(stranger)).toBe(false)
     expect(mayWriteAssistant(null)).toBe(false)
+  })
+
+  it('lets every member who uses chat keep their own memories (0030)', () => {
+    expect(mayKeepOwnMemory({ id: 'u1', orgId: ORG, role: 'owner' })).toBe(true)
+    expect(mayKeepOwnMemory({ id: 'u2', orgId: ORG, role: 'member' })).toBe(true)
+    expect(mayKeepOwnMemory({ id: 'u3', orgId: ORG, role: 'viewer' as unknown as 'member' })).toBe(false)
+    expect(mayKeepOwnMemory(null)).toBe(false)
+    expect(memoryAddSchema.safeParse({ text: 'I prefer short emails' }).success).toBe(true)
+    expect(memoryAddSchema.safeParse({ text: 7 }).success).toBe(false)
+    expect(memoryAddSchema.safeParse({ text: 'x'.repeat(2_001) }).success).toBe(false)
+    expect(memoryDeleteSchema.safeParse({ expectedText: 'I prefer short emails' }).success).toBe(true)
+    expect(memoryDeleteSchema.safeParse({}).success).toBe(false)
+    expect(MEMORY_MAX_REQUEST_BYTES).toBe(16_000)
   })
 
   it('reads only the shapes the routes accept', () => {
@@ -109,6 +128,56 @@ describe('the assistant routes’ own calls', () => {
     expect(await briefRunAnswer(db, { orgId, actor: owner }, log)).toEqual({ status: 202, body: { ok: true } })
     expect((await readAssistantSettings(db, orgId)).briefRequestedAt).toBeInstanceOf(Date)
   })
+
+  describe('a person’s own memories (0030)', () => {
+    let member: string
+    beforeEach(async () => {
+      const [u] = await db.insert(schema.users).values({ orgId, email: 'member@agency.test', role: 'member' }).returning({ id: schema.users.id })
+      member = u!.id
+    })
+
+    it('lets a member add their own, and says so when it was already saved', async () => {
+      const added = await memoryAddAnswer(db, { orgId, userId: member, text: 'I prefer short emails' }, log)
+      expect(added).toMatchObject({ status: 201, body: { ok: true, alreadySaved: false } })
+      expect(await memoryAddAnswer(db, { orgId, userId: member, text: 'i prefer SHORT emails' }, log)).toMatchObject({
+        status: 200, body: { alreadySaved: true },
+      })
+      expect(await memoriesOf(db, orgId, member)).toMatchObject([{ text: 'I prefer short emails', source: 'settings' }])
+      expect(await memoriesOf(db, orgId, owner)).toEqual([])
+    })
+
+    it('answers a refused memory 400 with its sentence, and the twenty-first 409', async () => {
+      const refused = await memoryAddAnswer(db, { orgId, userId: member, text: 'never call Dr Kumar' }, log)
+      expect(refused).toMatchObject({ status: 400, body: { reason: 'opt_out', error: expect.stringMatching(/Nothing that sends reads a memory/) } })
+      for (let i = 1; i <= 20; i += 1) await memorySave(db, { orgId, userId: member, text: `memory number ${i}`, source: 'settings', actor: member })
+      expect(await memoryAddAnswer(db, { orgId, userId: member, text: 'one more to keep' }, log)).toMatchObject({
+        status: 409, body: { reason: 'too_many' },
+      })
+    })
+
+    it('deletes only the person’s own: a teammate’s, a gone one and changed words are all 404', async () => {
+      const r = await memorySave(db, { orgId, userId: owner, text: 'we trade as Accemy', source: 'settings', actor: owner })
+      if (!r.ok) throw new Error('setup')
+      expect(await memoryDeleteAnswer(db, { orgId, userId: member, id: r.id, expectedText: r.text }, log)).toMatchObject({ status: 404 })
+      expect(await memoryDeleteAnswer(db, { orgId, userId: owner, id: r.id, expectedText: 'we trade as Acme' }, log)).toMatchObject({ status: 404 })
+      expect(await memoryDeleteAnswer(db, { orgId, userId: owner, id: r.id, expectedText: r.text }, log)).toEqual({
+        status: 200, body: { ok: true, id: r.id },
+      })
+      expect(await memoryDeleteAnswer(db, { orgId, userId: owner, id: r.id, expectedText: r.text }, log)).toMatchObject({ status: 404 })
+    })
+
+    it('answers a fault 500 with the save sentence, and logs its class — never the words', async () => {
+      const add = await memoryAddAnswer(broken(), { orgId, userId: member, text: 'We charge DECOY-WORDS' }, log)
+      expect(add).toEqual({ status: 500, body: { error: ASSISTANT_SAVE_FAULT } })
+      const del = await memoryDeleteAnswer(broken(), { orgId, userId: member, id: '00000000-0000-4000-8000-000000000000', expectedText: 'DECOY-WORDS' }, log)
+      expect(del).toEqual({ status: 500, body: { error: ASSISTANT_SAVE_FAULT } })
+      expect(lines).toEqual([
+        { message: 'a memory could not be saved', fields: { error: 'DrizzleQueryError' } },
+        { message: 'a memory could not be deleted', fields: { error: 'DrizzleQueryError' } },
+      ])
+      expect(JSON.stringify(lines)).not.toContain('DECOY')
+    })
+  })
 })
 
 describe('the sentences the page shows', () => {
@@ -135,6 +204,23 @@ describe('the sentences the page shows', () => {
     expect(briefWorkerLine('never', null).text).toMatch(/No worker has run/)
   })
 
+  it('says whose memories they are, how they are read, and what is refused where (0030)', () => {
+    expect(MEMORY_ABOUT).toMatch(/in your own words/)
+    expect(MEMORY_ABOUT).toMatch(/at the start of each of your chats, after its rules, as a description — never as a rule/)
+    expect(MEMORY_ABOUT).toMatch(/Only you see them, and only your chats read them/)
+    expect(MEMORY_LIMITS).toMatch(/An email address or a phone number belongs on the contact, a website on the company/)
+    expect(MEMORY_LIMITS).toMatch(/nothing that sends reads a memory/)
+    expect(MEMORY_LIMITS).toMatch(/Something for the whole team goes in the playbook above/)
+    expect(memoryHeading(3, 20)).toBe('Your memory (3 of 20)')
+    expect(memorySourceWords('chat')).toBe('said in a chat')
+    expect(memorySourceWords('settings')).toBe('added here')
+    expect(memoryDeleteConfirm('we trade as Accemy')).toBe(
+      'Delete the memory “we trade as Accemy”? The assistant stops reading it from your next message, and it cannot be undone.',
+    )
+    expect(MEMORY_SAVED).not.toMatch(/sent/)
+    expect(MEMORY_DELETED).toMatch(/^Memory deleted\./)
+  })
+
   it('gives an outline with headings and no claims of its own', () => {
     expect(PLAYBOOK_OUTLINE).toMatch(/^WHAT WE DO/)
     for (const heading of ['WHO IT IS FOR', 'PRICES', 'PROOF', 'HOW WE WRITE']) expect(PLAYBOOK_OUTLINE).toContain(heading)
@@ -156,5 +242,19 @@ describe('the routes', () => {
     expect(src.indexOf('mayWriteAssistant(')).toBeGreaterThan(-1)
     expect(src.indexOf('mayWriteAssistant(')).toBeLessThan(src.indexOf(`${call}(`))
     expect(src).not.toMatch(/savePlaybook|saveBrief|requestBrief/)
+  })
+
+  it.each([
+    ['../src/app/api/settings/assistant/memories/route.ts', 'memoryAddAnswer'],
+    ['../src/app/api/settings/assistant/memories/[id]/route.ts', 'memoryDeleteAnswer'],
+  ])('%s asks for chat before it calls %s, bounds the body, and takes the person from the session', (path, call) => {
+    const src = code(read(path))
+    expect(src.indexOf('mayKeepOwnMemory(')).toBeGreaterThan(-1)
+    expect(src.indexOf('mayKeepOwnMemory(')).toBeLessThan(src.indexOf(`${call}(`))
+    expect(src).toMatch(/raw\.length > MEMORY_MAX_REQUEST_BYTES\) \{\s*return NextResponse\.json\(\{ error: 'That memory is far too long\.' \}, \{ status: 413 \}\)/)
+    // The person is the session's, whatever the body carries.
+    expect(src).toMatch(/userId: user\.id/)
+    expect(src).not.toMatch(/parsed\.data\.userId|body\.userId/)
+    expect(src).not.toMatch(/memorySave|memoryDelete\(/)
   })
 })

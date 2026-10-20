@@ -500,6 +500,44 @@ because a second one stopped the live worker's tunnel. It also keeps the Mac fro
 idling to sleep while it runs (`caffeinate -is`; the display may sleep, and
 closing the lid on battery still sleeps it).
 
+**`./tools/run-worker.sh --connectors` sets up the connectors' keys from this
+terminal** (2026-10-16), in place of Settings → Connectors one server at a
+time. It runs no worker: it builds, reads three answers saved here — the
+database string, `SECRETS_KEY` (`--secrets-key` takes it) and the chat token —
+and starts `tools/connector-keys.ts` with those three alone in its
+environment. Without a saved `SECRETS_KEY` it stops and says to run
+`--secrets-key`; a `SECRETS_KEY` that does not open a credential already
+stored (it is not Vercel's) stops it before anything changes. Then it acts as
+the org's owner (it asks which, by number, when there are several, and every
+write is audited in that name): it lists the connectors — catalog entry,
+enabled, key on file, last test, last refusal — offers once to install the
+catalog's "works today" and "named header" servers not yet installed (Enter
+installs the read-only research ones: Exa, Firecrawl, Tavily, Jina, Context7,
+DeepWiki, Cloudflare docs), and for each connector that needs a key and has
+none, or whose key a call refused, prints and opens the provider's key page
+and asks for the key at a HIDDEN prompt the TypeScript entry reads from the
+terminal itself — the key never passes through the shell, an argument list
+or an environment, and goes only to Settings → Credentials' own writer,
+encrypted. Enter skips and leaves that connector exactly as it was. Each
+connector it touched is tested through the worker running on this machine,
+on its API port with the saved token — Test connection's own endpoint — and
+enabled only when that passes; with no worker answering, or one started with
+chat off (it made a token of its own and has no model to test with), the
+test waits and the connector stays disabled, so start the worker with chat
+on in another tab and run `--connectors` again: what it installed or keyed is
+then tested and enabled without a question. A connector it did not install
+or key — added on Settings → Connectors and left off, say — is listed and
+tested and enabled only if you pick it (Enter picks none), and one somebody
+switched off is never touched. It runs beside a live worker on purpose.
+Only what is typed while a question is on the screen answers it, up to the
+first Enter: a paste of two lines gives one answer, and anything typed while
+it works is dropped unseen. Ctrl-C, or Ctrl-D at an empty prompt, stops it;
+what was done before stays done. Last it asks once whether the read-only
+research servers may run without asking (default yes — `readsWithoutCard`,
+which no other server can take) and prints a table: connector, key, tested,
+enabled, runs without asking. No key is in it, or in any line it prints or
+any audit row.
+
 Besides the mailbox and SMS, it asks for the web app's public address
 (default `https://myagencyos.in`), the `UNSUBSCRIBE_SECRET` Vercel holds —
 asked only when sending is configured; the worker adds one-click

@@ -525,7 +525,7 @@ export function InboxQueue({
                       </button>
                     ) : null}
                     {!optedOut ? (
-                      <a className="linkish" style={{ fontSize: 12.5 }} href={askLink(askAboutReply(row.company?.domain ?? null, row.company?.name ?? null))}>
+                      <a className="linkish" style={{ fontSize: 12.5 }} href={askLink(askAboutReply(row.company?.domain ?? null))}>
                         Ask the assistant
                       </a>
                     ) : null}

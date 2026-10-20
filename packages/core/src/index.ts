@@ -61,3 +61,5 @@ export * from './html-text.js'
 export * from './slack-payload.js'
 // DoveSoft (0019): the DLT template rules an Indian SMS is scrubbed against, and the SMS opt-out reader.
 export * from './dlt.js'
+// Operator memory (0030): what a person asked the assistant to remember, in their own words.
+export * from './memory.js'

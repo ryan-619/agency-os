@@ -52,9 +52,21 @@ describe('the migrated-database harness', () => {
     for (const expected of ['orgs', 'users', 'companies', 'deals', 'touches', 'calls', 'suppressions']) {
       expect(names, expected).toContain(expected)
     }
-    // 0029's columns, the most recent things a migration added. This
-    // assertion has to name the NEWEST: a snapshot built from an older set
-    // of migrations would still carry every earlier one.
+    // 0031's table and its constraint, the most recent things a migration added.
+    // This assertion has to name the NEWEST: a snapshot built from an older
+    // set of migrations would still carry every earlier one.
+    expect(names).toContain('draft_originals')
+    const originalIndexes = await test.driver.select<{ indexname: string }>(
+      "select indexname from pg_indexes where tablename = 'draft_originals'",
+    )
+    expect(originalIndexes.map((i) => i.indexname)).toContain('draft_originals_one_per_message')
+    // 0030's table and its index, as further lines.
+    expect(names).toContain('assistant_memories')
+    const memoryIndexes = await test.driver.select<{ indexname: string }>(
+      "select indexname from pg_indexes where tablename = 'assistant_memories'",
+    )
+    expect(memoryIndexes.map((i) => i.indexname)).toContain('assistant_memories_one_wording')
+    // 0029's columns, as further lines.
     const contactCols = await test.driver.select<{ column_name: string }>(
       "select column_name from information_schema.columns where table_name = 'contacts'",
     )

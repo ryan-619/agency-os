@@ -12,7 +12,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   DLT_VAR_MAX_CHARS, PROMOTIONAL_WINDOW, isIndianNumber, matchesTemplate, normaliseDltHeader, parseTemplate,
-  parseTemplateCategory, promotionalBand, renderTemplate, smsOptOut, templateCategoriesFor,
+  parseTemplateCategory, promotionalBand, renderTemplate, smsOptOut, templateCategoriesFor, textHasLink,
 } from '../src/index.js'
 
 describe('parsing a registered body', () => {
@@ -166,6 +166,23 @@ describe('rendering', () => {
     const r = renderTemplate(body, vars)
     expect(r.ok).toBe(true)
     expect(r.ok && matchesTemplate(r.text, body)).toBe(true)
+  })
+
+  /**
+   * Operator memory (0030) refuses a link through `textHasLink`, the template
+   * rule's own runs — so the two agree on every fixture above: each link a
+   * slot was refused for is a link, and none of the look-alikes is.
+   */
+  it('reads a link exactly as the template rule does (textHasLink)', () => {
+    for (const link of [
+      'tinyurl.com/abc', 'bit.ly/x', 'acme.in', 'ACME.co.in', 'wa.me/919876543210', 'https://evil.example/x',
+      'tinyurl.com/abc', 'tinyurl.com/offer today', 'ftp://acme/x', 'https://x.co/a', 'www.acme.com',
+    ]) {
+      expect(textHasLink(link), link).toBe(true)
+    }
+    for (const plain of ['Dr.Rao', 'A.K. Sharma', 'v2.0.1', 'report.pdf', 'priya.in@acme.com', 'Hi Priya.Your call is confirmed.', '15.09.2026']) {
+      expect(textHasLink(plain), plain).toBe(false)
+    }
   })
 
   it('leaves a link or a number that is the template’s own fixed text alone', () => {

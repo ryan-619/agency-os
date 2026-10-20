@@ -887,6 +887,31 @@ describe('abortableSleep', () => {
  * exactly as a read is, rather than slipping past the ledger.
  */
 describe('internal writes run without a card; what reaches a person keeps one', () => {
+  /**
+   * Operator memory (0030): saving the person's own words is an internal
+   * write and runs at once, audited as one; forgetting one is a delete, and
+   * waits — so a page that says "forget everything" is a card nobody approves.
+   */
+  it('runs remember at once, audited as an internal write, and parks delete_memory on a person', async () => {
+    const details: Record<string, unknown>[] = []
+    const ensureApproval = vi.fn(async () => approvalRow())
+    const { deps, emitted } = makeDeps({
+      ensureApproval,
+      audit: async (action, detail) => {
+        if (action === 'agent.tool_allow') details.push(detail)
+      },
+    })
+    const canUseTool = makeCanUseTool(deps)
+    expect(await canUseTool('mcp__agency__remember', { text: 'I prefer short emails' }, options())).toEqual({ behavior: 'allow' })
+    expect(ensureApproval).not.toHaveBeenCalled()
+    expect(details).toEqual([
+      expect.objectContaining({ toolName: 'mcp__agency__remember', risk: 'medium', rule: 'writes_internal_state' }),
+    ])
+    await canUseTool('mcp__agency__delete_memory', { text: 'I prefer short emails' }, options({ toolUseID: 'toolu_2' }))
+    expect(ensureApproval).toHaveBeenCalledTimes(1)
+    expect(emitted.some((e) => e.kind === 'approval_requested')).toBe(true)
+  })
+
   it('runs an internal write at once — granted, audited as what it is, no card', async () => {
     const ensureApproval = vi.fn()
     const details: Record<string, unknown>[] = []
@@ -912,7 +937,7 @@ describe('internal writes run without a card; what reaches a person keeps one', 
     ])
   })
 
-  it.each(['update_deal', 'add_company', 'create_campaign', 'generate_proposal', 'add_suppression', 'pause_contact'])(
+  it.each(['update_deal', 'add_company', 'create_campaign', 'generate_proposal', 'add_suppression', 'pause_contact', 'remember'])(
     'runs %s at once',
     async (tool) => {
       const ensureApproval = vi.fn()
@@ -927,6 +952,7 @@ describe('internal writes run without a card; what reaches a person keeps one', 
   // wait: a delete cannot be undone.
   it.each([
     'queue_touch', 'enrol_contacts', 'resume_contact', 'delete_contacts', 'delete_companies', 'delete_meeting', 'delete_task',
+    'delete_memory',
   ])('still parks %s on a person', async (tool) => {
     const ensureApproval = vi.fn(async () => approvalRow())
     const { deps, emitted } = makeDeps({ ensureApproval })
@@ -966,7 +992,8 @@ describe('internal writes run without a card; what reaches a person keeps one', 
       'mcp__agency__queue_touch', 'mcp__agency__enrol_contacts', 'mcp__agency__resume_contact',
       'mcp__agency__add_note', 'mcp__agency__add_suppression', 'mcp__agency__pause_contact',
       'mcp__agency__update_deal', 'mcp__agency__delete_contacts', 'mcp__agency__delete_companies',
-      'mcp__agency__delete_meeting', 'mcp__agency__delete_task', 'mcp__exa__web_search_exa', 'Agent',
+      'mcp__agency__delete_meeting', 'mcp__agency__delete_task', 'mcp__agency__remember', 'mcp__agency__delete_memory',
+      'mcp__exa__web_search_exa', 'Agent',
     ]
     for (const tool of declined) {
       const result = await canUseTool(

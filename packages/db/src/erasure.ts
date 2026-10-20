@@ -65,6 +65,8 @@
  *
  * NOT scrubbed, and the page says so: chat transcripts (the agent's
  * conversations are the team's record, and the agent was told only ids);
+ * the assistant's saved memories (0030), a teammate's own words about how
+ * they work, which may name the person and are theirs to delete;
  * audit detail (ids and counts by design, §2.3 — with two exceptions the
  * record names: a reason a teammate typed, and the suppression list's own
  * history, whose `suppression.*` rows carry the value they changed and are
@@ -114,6 +116,9 @@ export const ERASURE_PLACEHOLDER = '[erased at the person’s request]'
 /** Said inside the record, so the file is honest about its own edges. */
 export const ERASURE_NOT_INCLUDED: readonly string[] = Object.freeze([
   'Chat transcripts with the agent. They are the team’s conversations, and the agent is given ids rather than a person’s words.',
+  'The assistant’s saved memories. Each is a teammate’s own words about how they work, read only by their own chats, ' +
+    'and one may name this person. They are neither in this record nor scrubbed by an erasure; the teammate who ' +
+    'saved one deletes it on Settings → Assistant.',
   'Audit log detail. It records ids, counts and kinds rather than messages, with two exceptions that are kept: a reason ' +
     'a teammate typed (pausing a person, lifting a refusal), and the suppression list’s own history — a row saying an ' +
     'address, number or profile was added to or removed from the list carries that value, and is kept after an erasure ' +

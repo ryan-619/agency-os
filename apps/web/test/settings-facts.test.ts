@@ -320,11 +320,44 @@ describe('a refused mailbox login', () => {
   it('is said on the worker line, in the dashboard’s words', () => {
     expect(SMTP_LOGIN_REFUSED_WORDS).toBe(DASHBOARD_SMTP_REFUSED)
     expect(IMAP_LOGIN_REFUSED_WORDS).toBe(DASHBOARD_IMAP_REFUSED)
+    // 2026-10-16: the worker HOLDS approved email while the login is refused —
+    // nothing fails, nothing needs drafting again — and the words say so.
+    expect(SMTP_LOGIN_REFUSED_WORDS).toMatch(/approved emails are HELD/)
+    expect(SMTP_LOGIN_REFUSED_WORDS).not.toMatch(/fail/)
     const line = workerLine(heartbeatReport(row({ smtpLogin: 'refused' }), true, NOW))
     expect(line.tone).toBe('warn')
     expect(line.text).toContain('The mail server REFUSED the sending login')
+    expect(line.text).toContain('approved emails are HELD')
     const both = workerLine(heartbeatReport(row({ smtpLogin: 'refused', imapLogin: 'refused' }), true, NOW))
     expect(both.text).toContain('The mailbox REFUSED the reply-reading login')
+  })
+
+  /**
+   * The sender claims no email while the login is refused, so a held email
+   * stays approved or queued with no refusal code and no error: "carries its
+   * reason on the message" is false of it, and the answer to "why would
+   * nothing send?" must not say it, or say `ok`, beside the warn line.
+   */
+  it('makes the Sending answer a warning that names the hold, not a reason on the message', () => {
+    for (const outreach of ['send-and-receive', 'send-only']) {
+      for (const sms of [undefined, 'off', 'on'] as const) {
+        const r = { ...(row({ smtpLogin: 'refused', ...(sms ? { sms } : {}) }) as object), outreach } as never
+        const a = sendingAnswer(heartbeatReport(r, true, NOW))
+        expect(a.tone).toBe('warn')
+        expect(a.text).toContain('approved emails are HELD')
+        expect(a.text).toContain('with no reason on the message')
+        expect(a.text).toContain('./tools/run-worker.sh --gmail')
+        expect(a.text).not.toMatch(/carries its reason on the message/)
+        if (sms === 'on') expect(a.text).toContain('Approved texts still go through DoveSoft.')
+        else expect(a.text).not.toContain('Approved texts still go')
+      }
+    }
+    // Any other answer about the login leaves the Sending answer as it was.
+    const plain = sendingAnswer(heartbeatReport(row({}), true, NOW))
+    for (const smtpLogin of ['unchecked', 'ok', 'unreachable']) {
+      expect(sendingAnswer(heartbeatReport(row({ smtpLogin }), true, NOW))).toEqual(plain)
+    }
+    expect(plain.tone).toBe('ok')
   })
 
   it('leaves the line as it was for any other answer', () => {
