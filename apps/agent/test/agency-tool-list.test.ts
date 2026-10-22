@@ -8,6 +8,12 @@
  * available", the model went on with the connectors alone, and no log line
  * said why. These tests list the REAL server through MCP's own transport, the
  * request the CLI makes, and show that the check can fail.
+ *
+ * SDK 0.3.308 (2026-10-22) converts a `z.record`, and leaves out only a tool
+ * it still cannot convert, with a process warning the worker's log never
+ * sees. So the shape at fault here is a `z.map`, and the failure is one tool
+ * missing from an answer that otherwise succeeds — which the boot check must
+ * still name.
  */
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
@@ -33,14 +39,18 @@ function inert(omit?: ReadonlySet<string>) {
 
 const ALL_NAMES = AGENCY_TOOLS.map((spec) => spec.name).sort()
 
-/** create_icp as it shipped: its weights a record, which the SDK cannot describe. */
-function withTheRecordShape(): readonly AgencyToolSpec[] {
+/** create_icp with one field in a shape JSON Schema cannot express. */
+function withShape(weights: z.ZodType): readonly AgencyToolSpec[] {
   return AGENCY_TOOLS.map((spec) =>
-    spec.name === 'create_icp'
-      ? ({ ...spec, shape: { ...spec.shape, weights: z.record(z.string().max(60), z.number().int()).optional() } } as AgencyToolSpec)
-      : spec,
+    spec.name === 'create_icp' ? ({ ...spec, shape: { ...spec.shape, weights } } as AgencyToolSpec) : spec,
   )
 }
+
+/** A field the SDK still cannot describe: a Map has no JSON Schema. */
+const unconvertible = () => withShape(z.map(z.string().max(60), z.number().int()).optional())
+
+/** create_icp as it shipped on 2026-10-07: its weights a record. */
+const asShipped = () => withShape(z.record(z.string().max(60), z.number().int()).optional())
 
 function recordingLog() {
   const lines: Array<{ level: 'info' | 'error'; msg: string; fields?: Record<string, unknown> }> = []
@@ -64,23 +74,29 @@ describe('the agency tools the model is shown', () => {
     expect(await unlistableAgencyTools()).toEqual({ unlistable: [] })
   })
 
-  it('loses EVERY tool to one shape the SDK cannot describe — which is why the worker asks', async () => {
-    const specs = withTheRecordShape()
+  it('loses a tool to one shape the SDK cannot describe, with nothing in the answer to say so — which is why the worker asks', async () => {
+    const specs = unconvertible()
     const whole = createSdkMcpServer({
       name: 'agency',
       version: '1.0.0',
       tools: specs.map((spec) => tool(spec.name, spec.description, spec.shape, async () => ({ content: [] }))),
     })
+    // 0.3.308: the answer succeeds and is one tool short. (0.3.269 failed
+    // the whole answer; `unlistableAgencyTools` reads either.)
     const listing = await listServerTools(whole)
-    expect(listing.ok).toBe(false)
+    expect(listing.ok && [...listing.names].sort()).toEqual(ALL_NAMES.filter((name) => name !== 'create_icp'))
 
     // The check names the one at fault, and the rest list without it.
     expect(await unlistableAgencyTools(specs)).toEqual({ unlistable: ['create_icp'] })
   })
 
+  it('lists the record-shaped create_icp that emptied the list on 0.3.269 — the SDK converts a record since 0.3.308', async () => {
+    expect(await unlistableAgencyTools(asShipped())).toEqual({ unlistable: [] })
+  })
+
   it('leaves out only the tool that cannot be listed, and says so at error', async () => {
     const log = recordingLog()
-    const omit = await agencyToolsToOmit(log, withTheRecordShape())
+    const omit = await agencyToolsToOmit(log, unconvertible())
     expect([...omit]).toEqual(['create_icp'])
     expect(log.lines).toEqual([
       {

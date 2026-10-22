@@ -167,13 +167,22 @@ function buildAgencyServer(specs: readonly AgencyToolSpec[], deps: McpDeps): Mcp
 //
 // The CLI asks the in-process server for its tools (`tools/list`), and the
 // SDK turns each tool's zod shape into JSON Schema in that one answer. A shape
-// it cannot convert — any `z.record`, measured against 0.3.269 — makes the
-// WHOLE answer an error, and the CLI is then left with no agency tool at all:
+// it cannot convert — any `z.record`, measured against 0.3.269 — made the
+// WHOLE answer an error, and the CLI was then left with no agency tool at all:
 // every call is "No such tool available", the model works on with the
 // connectors alone, and no log line says why. That is what create_icp's
 // `weights` did on 2026-10-07. So the worker asks once at boot, the way the
 // CLI asks, and leaves out — loudly — any tool that cannot be listed: a bad
 // shape costs that tool, never the other fifty.
+//
+// SDK 0.3.308 (measured 2026-10-22) converts with its own zod 4.6.2, which
+// takes a `z.record`, and leaves out only a tool it still cannot convert — a
+// `z.map`, a `z.date`, a `z.custom` — answering with the rest and a Node
+// process warning (`CLAUDE_SDK_MCP_TOOL_SCHEMA_UNCONVERTIBLE`) that the
+// worker's log never carries. That tool is still one the system prompt names
+// and the model will not find, so the check below still names it, at error;
+// `unlistableAgencyTools` reads a listing that succeeded without it as well as
+// one that failed whole.
 // ---------------------------------------------------------------------------
 
 /** One JSON-RPC message, as far as a listing reads it. */

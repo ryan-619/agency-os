@@ -59,6 +59,7 @@ export const ALLOWED_OPTION_KEYS = Object.freeze([
   'strictMcpConfig',
   'systemPrompt',
   'tools',
+  'verbatimPrompts',
 ] as const)
 
 /**
@@ -124,12 +125,15 @@ export interface BuildOptionsInput {
   readonly resume?: string | undefined
   readonly model?: string | undefined
   /**
-   * Where the Claude Code binary is, when it is not on PATH.
+   * Where the Claude Code binary is, when it should not be the bundled one.
    *
-   * The SDK bundles no CLI — it drives one — and resolves `claude` from PATH
-   * by default. A machine whose only copy came with the desktop app has it
-   * under Application Support and nothing on PATH, so the SDK finds nothing
-   * and the failure reads like an auth problem rather than a missing file.
+   * Unset, the SDK runs the CLI its platform package bundles
+   * (`@anthropic-ai/claude-agent-sdk-<platform>`), whatever is on PATH —
+   * measured 2026-10-22: no path given and no `claude` on PATH, the turn ran
+   * on the bundled 2.1.308. So an SDK upgrade upgrades the CLI with it, and
+   * this (CLAUDE_CODE_PATH) is for running another binary on purpose — which
+   * then has to be kept new enough for AGENT_MODEL by hand: on 2026-10-22
+   * the API refused Claude Code 2.1.269 for the 5.5 models.
    */
   readonly pathToClaudeCodeExecutable?: string | undefined
   /** Passed explicitly so nothing else in the process environment leaks in. */
@@ -147,9 +151,10 @@ export interface BuildOptionsInput {
  * 200k-token context — every turn on the live site answered "Prompt is too
  * long", and so did the CLI's own retry after it had compacted the thread to
  * a summary. Measured against CLI 2.1.269 through `setMcpServers`, as a turn
- * hands connectors over: `disallowedTools` naming `mcp__<name>__<tool>`
- * leaves that one tool out of the request's `tools`, and `mcp__<name>__*`
- * leaves out every tool of that server.
+ * hands connectors over, and again against 2.1.308 (2026-10-22):
+ * `disallowedTools` naming `mcp__<name>__<tool>` leaves that one tool out of
+ * the request's `tools`, and `mcp__<name>__*` leaves out every tool of that
+ * server.
  *
  * It only ever removes. Both gate rings still refuse the same names, so a
  * CLI that ignored the list would change what the model is shown and nothing
@@ -216,6 +221,15 @@ export function buildQueryOptions(input: BuildOptionsInput): Options {
      *    --allowedTools are ignored". That closes (b) and (c) together, even
      *    if someone later adds a bare entry to the array above.
      *  - `permissions.disableBypassPermissionsMode: 'disable'` — closes (a).
+     *  - `permissions.disableAutoMode: 'disable'` — closes auto mode, in
+     *    which "a model classifier approves or denies each call, prompting
+     *    through canUseTool when it cannot decide". 0.3.308 documents that
+     *    an OMITTED `permissionMode` starts in `auto` wherever that is the
+     *    default; `permissionMode: 'default'` above already says otherwise,
+     *    and this says it again where a later edit to that line cannot
+     *    undo it. Both the SDK's restrictive filter (sdk.mjs) and the CLI's
+     *    keep `permissions.disableAutoMode` (measured 2026-10-22 against
+     *    CLI 2.1.308: the turn runs, in permission mode `default`).
      *
      * Do not add `permissions.defaultMode` here: the filter drops it silently,
      * so it would read as protection that is not there.
@@ -227,8 +241,27 @@ export function buildQueryOptions(input: BuildOptionsInput): Options {
      */
     managedSettings: {
       allowManagedPermissionRulesOnly: true,
-      permissions: { disableBypassPermissionsMode: 'disable' },
+      permissions: { disableBypassPermissionsMode: 'disable', disableAutoMode: 'disable' },
     },
+
+    /**
+     * The person's words reach the model exactly as they typed them.
+     *
+     * Without it the CLI treats a chat message as if it were typed into
+     * Claude Code: `@path` is expanded into the FILE'S CONTENTS, read from
+     * the worker's cwd — `tools: []` and `Read` in `disallowedTools` do not
+     * stop it — and a leading `/word` runs as a CLI command. Measured on
+     * 2026-10-22 against CLI 2.1.308 and a fake API: "What does @secret.txt
+     * say?" put the file's text in the request, and `/cost` and `/compact`
+     * were answered by the CLI with no request at all. On the operator's Mac
+     * the worker's cwd is this repository, which holds `.env.local`, so any
+     * member with chat could have put a credential in the agent's context
+     * and its transcript (§2.3). With this on, both arrive as plain text;
+     * the request is otherwise byte-identical but for the CLI's per-turn
+     * `<total_tokens>` reminder. The option is new in SDK 0.3.308 (the CLI
+     * has honoured it since 2.1.248).
+     */
+    verbatimPrompts: true,
 
     // --- what the agent is told -------------------------------------------
     //
@@ -360,15 +393,23 @@ export function childEnv(credential: AgentCredential): Record<string, string | u
     // instructions — notes written for a coding assistant, and a file that
     // anyone able to write the operator's home directory could turn into
     // instructions to this agent. `settingSources: []` does not stop it.
+    // Re-measured against CLI 2.1.308 (2026-10-22): still read without
+    // this, and not with it.
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
     // Nor any CLAUDE.md or rules file: with skills on, `settingSources:
     // ['project']` would read one from the worker's cwd, which on the Mac is
     // this repository. The agent's instructions are the system prompt.
+    // Re-measured against 2.1.308: under ['project'] a CLAUDE.md and a
+    // .claude/CLAUDE.md in the cwd reach the request without this, and
+    // neither does with it.
     CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
     // Every agency tool in the prompt, never deferred behind a search tool.
-    // Unset, CLI 2.1.269 chooses tool search, and only ToolSearch's absence
-    // (`tools: []`) keeps it off; a CLI that kept it would hide every tool
-    // the system prompt names behind a search the model cannot run.
+    // Unset, CLI 2.1.269 chose tool search, and only ToolSearch's absence
+    // (`tools: []`) kept it off; a CLI that kept it would hide every tool
+    // the system prompt names behind a search the model cannot run. Unset,
+    // 2.1.308 adds a deferred `DeferredToolPlaceholder` to every request;
+    // with this, the request's tools are the agency's and the connectors'
+    // and nothing else (measured 2026-10-22).
     ENABLE_TOOL_SEARCH: 'false',
   }
 }

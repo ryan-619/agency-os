@@ -139,6 +139,9 @@ describe('the three documented bypasses are closed', () => {
     const managed = fixture().managedSettings as Record<string, unknown>
     expect(managed['allowManagedPermissionRulesOnly']).toBe(true)
     expect((managed['permissions'] as Record<string, unknown>)['disableBypassPermissionsMode']).toBe('disable')
+    // Auto mode, in which a model classifier approves calls itself: 0.3.308
+    // documents it as where an omitted `permissionMode` starts.
+    expect((managed['permissions'] as Record<string, unknown>)['disableAutoMode']).toBe('disable')
     // Silently dropped by the filter, so setting it would read as protection
     // that is not there.
     expect((managed['permissions'] as Record<string, unknown>)['defaultMode']).toBeUndefined()
@@ -146,6 +149,17 @@ describe('the three documented bypasses are closed', () => {
 
   it('sets a gate at all', () => {
     expect(typeof fixture().canUseTool).toBe('function')
+  })
+
+  /**
+   * Measured on 2026-10-22 against CLI 2.1.308 and a fake API: without it,
+   * "@secret.txt" in a chat message put that file's contents — read from the
+   * worker's cwd, past `tools: []` and a denied `Read` — into the request,
+   * and "/cost" ran as a CLI command. The worker's cwd on the operator's Mac
+   * is the repository, `.env.local` and all.
+   */
+  it('delivers the person’s words as written: no @file expansion, no slash commands', () => {
+    expect(fixture().verbatimPrompts).toBe(true)
   })
 })
 
@@ -167,9 +181,9 @@ describe('the agent has no shell, no filesystem and no web', () => {
    * of them off until an owner reviewed them, was still DESCRIBED to the model
    * in every message, and the descriptions alone took the request past the
    * model's context — every turn answered "Prompt is too long". Measured
-   * against CLI 2.1.269 through `setMcpServers`: a name in `disallowedTools`
-   * is left out of the request's tools, and `mcp__<name>__*` leaves out the
-   * whole server.
+   * against CLI 2.1.269 through `setMcpServers`, and again against 2.1.308
+   * (2026-10-22): a name in `disallowedTools` is left out of the request's
+   * tools, and `mcp__<name>__*` leaves out the whole server.
    */
   it('takes the tools the gate refuses out of what the model is told it has', () => {
     const options = buildQueryOptions({

@@ -9,7 +9,7 @@
  * in-process, its decrypted `authorization`/`x-api-key` header or its stdio
  * credential included, for as long as the turn runs. Anyone who can list
  * processes on the worker host could read it. Read out of the installed
- * `sdk.mjs` (0.3.269), not assumed:
+ * `sdk.mjs` (0.3.269, and again in 0.3.308 on 2026-10-22), not assumed:
  *
  *  - `query()` splits `options.mcpServers` in two: a server with
  *    `type: 'sdk'` and a live `instance` is kept in the SDK process and its
@@ -28,10 +28,13 @@
  *
  * ## What the CLI does with the payload
  *
- * Read from the shipped binary (2.1.269) and measured against it:
- * `mcp_set_servers` is AUTHORITATIVE. It replaces the dynamic set, and an
- * in-process server registered at `initialize` but missing from the payload
- * is REMOVED — measured: `{ removed: ['agency'] }`. So `agency` rides in the
+ * Read from the shipped binary (2.1.269) and measured against it, and
+ * measured again against 2.1.308 (2026-10-22): `mcp_set_servers` is
+ * AUTHORITATIVE. It replaces the dynamic set, and an in-process server
+ * registered at `initialize` but missing from the payload is REMOVED —
+ * measured: `{ removed: ['agency'] }`, and on 2.1.308 a payload sent before
+ * the CLI had finished starting answered `removed: []` and still left every
+ * agency tool out of the request. So `agency` rides in the
  * payload too, as the same instance, which the SDK recognises and leaves
  * connected. The reply waits for every server to connect or fail, bounded by
  * the CLI's own MCP timeout (30 s by default), so the first message of a

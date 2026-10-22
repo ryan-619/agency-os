@@ -2795,6 +2795,18 @@ export async function recordInboundReply(
     /** See `InboundLog`. Defaults to a structured line on stderr. */
     readonly log?: InboundLog
     readonly now?: Date
+    /**
+     * When the message reached the mailbox — IMAP's INTERNALDATE — for a
+     * reply recorded late (review, 2026-10-22). The worker's watch reads a
+     * reply a person opened in Gmail before the worker did, so such a reply
+     * is recorded hours or a weekend after it came: "call me on Monday",
+     * sent on a Friday and read from Monday's date, was a task a week late,
+     * saying the reply came on Monday. It dates the reply (`sent_at`) and is
+     * the day `laterAskTask` reads the words from; the pause, the cancel
+     * and the audit rows stay at `now`, when they happen. Absent, invalid or
+     * later than `now` (a server's clock): `now`.
+     */
+    readonly receivedAt?: Date | null
   },
 ): Promise<{
   touchId: string
@@ -2823,6 +2835,10 @@ export async function recordInboundReply(
   companyDomain: string | null
 }> {
   const now = args.now ?? new Date()
+  const receivedAt =
+    args.receivedAt && Number.isFinite(args.receivedAt.getTime()) && args.receivedAt.getTime() <= now.getTime()
+      ? args.receivedAt
+      : now
   const log = args.log ?? stderrLog
 
   // Postgres refuses U+0000 in text, so a reply carrying one failed its
@@ -2959,7 +2975,7 @@ export async function recordInboundReply(
           providerId,
           inReplyTo: args.inReplyTo ?? null,
           replyKind,
-          sentAt: now,
+          sentAt: receivedAt,
         })
         .returning({ id: schema.touches.id })
       const touchId = inserted[0]?.id
@@ -3132,7 +3148,9 @@ export async function recordInboundReply(
       if (companyId && !optedOut && !automatic) {
         await tx
           .transaction((sp) =>
-            laterAskTask(sp as unknown as AgencyDb, { orgId: args.orgId, contactId: args.contactId, companyId, body: body ?? '', now }),
+            laterAskTask(sp as unknown as AgencyDb, {
+              orgId: args.orgId, contactId: args.contactId, companyId, body: body ?? '', repliedAt: receivedAt,
+            }),
           )
           .catch(() => null)
       }
@@ -3571,6 +3589,8 @@ export async function handleInboundEmail(
     /** Forwarded to `recordInboundReply`; see `InboundLog`. */
     readonly log?: InboundLog
     readonly now?: Date
+    /** When the mail reached the mailbox (IMAP's INTERNALDATE); forwarded to `recordInboundReply`. */
+    readonly receivedAt?: Date | null
   },
 ): Promise<InboundOutcome> {
   // 0. What the mail says about itself, before anything is matched: a
@@ -3659,6 +3679,7 @@ export async function handleInboundEmail(
         inReplyTo: hit.id,
         autoReply,
         ...(mail.now ? { now: mail.now } : {}),
+        ...(mail.receivedAt ? { receivedAt: mail.receivedAt } : {}),
         ...(mail.log ? { log: mail.log } : {}),
       })
       return {
@@ -3699,6 +3720,7 @@ export async function handleInboundEmail(
     providerId: mail.messageId ?? null,
     autoReply,
     ...(mail.now ? { now: mail.now } : {}),
+    ...(mail.receivedAt ? { receivedAt: mail.receivedAt } : {}),
     ...(mail.log ? { log: mail.log } : {}),
   })
   return {

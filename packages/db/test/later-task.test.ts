@@ -38,7 +38,7 @@ describe('a reply that asks to be contacted later', () => {
     await test?.close()
   })
 
-  const reply = (body: string, over: { autoReply?: boolean } = {}) =>
+  const reply = (body: string, over: { autoReply?: boolean; receivedAt?: Date } = {}) =>
     recordInboundReply(db, { orgId, contactId, channel: 'email', from: 'ravi@kumardental.in', subject: 'Re: hello', body, now: NOW, ...over })
   const tasks = () => db.select().from(schema.tasks).where(eq(schema.tasks.companyId, companyId))
 
@@ -70,6 +70,40 @@ describe('a reply that asks to be contacted later', () => {
     await reply('I am out of the office. Please call me next week.', { autoReply: true })
     await reply('Sounds good.\n\nOn Mon, 5 Oct 2026, Ryan wrote:\n> Shall I call you next month?')
     expect(await tasks()).toEqual([])
+  })
+
+  /**
+   * Review (2026-10-22): the worker's watch records a reply a person opened
+   * in Gmail first, so a reply recorded late is the usual case there. Read
+   * from the day it was RECORDED, "on Monday" sent on a Friday and recorded
+   * the Thursday after was a call a week late, saying the reply came that
+   * Thursday. `receivedAt` (IMAP's INTERNALDATE) dates the reply and is the
+   * day its words are read from; the pause stays at when it was recorded.
+   */
+  it('reads the day from when the reply came, not when it was recorded', async () => {
+    // Friday 2 October 2026, 15:30 in India; recorded Thursday the 8th (NOW).
+    const friday = new Date('2026-10-02T10:00:00.000Z')
+    const recorded = await reply('Busy this week. Please call me on Monday.', { receivedAt: friday })
+    const [task] = await tasks()
+    // Monday 5 October, 10:00 in India — not Monday the 12th.
+    expect(task!.dueAt).toEqual(new Date('2026-10-05T04:30:00.000Z'))
+    expect(task!.detail).toContain('Their reply on 2026-10-02')
+    const [stored] = await db.select().from(schema.touches).where(eq(schema.touches.id, recorded.touchId))
+    expect(stored!.sentAt).toEqual(friday)
+    const [contact] = await db.select().from(schema.contacts).where(eq(schema.contacts.id, contactId))
+    expect([contact!.pausedAt, contact!.pausedReason]).toEqual([NOW, `replied ${NOW.toISOString()}`])
+  })
+
+  it('reads a received time later than now, or one that is not a date, as now', async () => {
+    for (const receivedAt of [new Date('2026-10-20T00:00:00.000Z'), new Date(Number.NaN)]) {
+      const recorded = await reply('Can we talk on Monday?', { receivedAt })
+      const [stored] = await db.select().from(schema.touches).where(eq(schema.touches.id, recorded.touchId))
+      expect(stored!.sentAt).toEqual(NOW)
+    }
+    // Monday 12 October, 10:00 in India: read from the 8th.
+    expect((await tasks()).map((t) => t.dueAt)).toEqual([
+      new Date('2026-10-12T04:30:00.000Z'), new Date('2026-10-12T04:30:00.000Z'),
+    ])
   })
 
   it('never costs the reply its record when the task cannot be written', async () => {

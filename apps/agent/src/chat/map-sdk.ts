@@ -143,6 +143,38 @@ function tooLong(blocks: readonly ContentBlock[]): boolean {
   return blocks.some((b) => b?.type === 'text' && typeof b.text === 'string' && /prompt is too long/i.test(b.text))
 }
 
+/**
+ * The API refusing the worker's Claude Code CLI as too old for the model.
+ *
+ * On 2026-10-22 every chat turn failed with "API Error: 400 Claude Code
+ * 2.1.269 does not support this model; version 2.1.280 or newer is
+ * required" for claude-sonnet-5-5, and the CLI reports it as `error:
+ * 'unknown'` (measured against 2.1.308 and a fake API answering the same
+ * 400) — which this file read as "Anthropic refused the request (unknown)"
+ * and called worth retrying, when nothing but an update can work. Matched on
+ * the API's own words; only the version number it names is repeated, and
+ * only when it reads as one.
+ */
+const CLI_TOO_OLD = /does not support this model; version (\d{1,4}\.\d{1,4}\.\d{1,6}) or newer is required/i
+
+function cliTooOld(blocks: readonly ContentBlock[]): ChatEventBody | null {
+  for (const b of blocks) {
+    if (b?.type !== 'text' || typeof b.text !== 'string') continue
+    const match = CLI_TOO_OLD.exec(b.text)
+    if (!match) continue
+    return {
+      kind: 'error',
+      code: 'chat_account',
+      retryable: false,
+      message:
+        `The model needs a newer Claude Code than the worker runs (version ${match[1]} or newer). Nothing was ` +
+        'done. Update the worker — npm install brings the Agent SDK and the Claude Code it bundles up to date, ' +
+        'or update the one CLAUDE_CODE_PATH names — and restart it; or set AGENT_MODEL to a model it supports.',
+    }
+  }
+  return null
+}
+
 interface ContentBlock {
   readonly type?: string
   readonly text?: string
@@ -200,6 +232,8 @@ export function mapSdkMessage(msg: SDKMessage, ctx: MapContext): ChatEventBody[]
       const refusal = (msg as { error?: string }).error
       if (refusal) {
         if (refusal === 'invalid_request' && tooLong(blocks)) return [PROMPT_TOO_LONG]
+        const outdated = cliTooOld(blocks)
+        if (outdated) return [outdated]
         const known = API_REFUSALS[refusal]
         return [
           {
@@ -290,9 +324,11 @@ export function mapSdkMessage(msg: SDKMessage, ctx: MapContext): ChatEventBody[]
       // A DELTA, not the raw value. Phase 2 runs one query() per turn so the
       // two are usually the same, but the documented shape is cumulative and
       // a resumed session that carried a total forward would bill it twice.
-      // And re-priced for a model the bundled CLI does not know: it charges
-      // Sonnet 5.5 and Opus 5.5 at its Opus 4.x fallback rate
-      // (`correctedCostUsd`, packages/core/src/model-prices.ts).
+      // And re-priced for a model the CLI does not know, which it charges at
+      // its Opus 4.x fallback rate (`correctedCostUsd`,
+      // packages/core/src/model-prices.ts). CLI 2.1.308 prices Sonnet 5.5
+      // and Opus 5.5 from its own list (`costBasis: 'list'`), so for them it
+      // changes nothing; 2.1.269 did not.
       const totalUsd = correctedCostUsd(result.total_cost_usd ?? 0, result.modelUsage)
       const turnUsd = Math.max(0, totalUsd - ctx.costSeenUsd)
       return [

@@ -124,12 +124,24 @@ export interface BuildResult {
  * and fails on any name it emits that is neither scrubbed here nor on its
  * short list of things a child may see, so a variable added there later has
  * to be decided about here.
+ *
+ * And what the CLI ADDS of its own (2026-10-22). Measured against CLI
+ * 2.1.308 by a stdio connector that wrote its environment down: besides the
+ * markers this file always expected, the CLI hands every stdio child
+ * `CLAUDE_CODE_MESSAGING_SOCKET` and `CLAUDE_CODE_MESSAGING_TOKEN` — the path
+ * of the session's cross-session inbox and its bearer token, with which the
+ * CLI's own help text shows a peer injecting `{"type":"user",…}` messages
+ * into the running session. A connector holding them could speak to the
+ * agent as the person whose chat it is. The CLI lists the token among its
+ * own secret variables; neither is needed by an MCP server.
  */
 export const SCRUBBED_FROM_STDIO: readonly string[] = Object.freeze([
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
   'ANTHROPIC_CUSTOM_HEADERS',
   'CLAUDE_CODE_OAUTH_TOKEN',
+  'CLAUDE_CODE_MESSAGING_SOCKET',
+  'CLAUDE_CODE_MESSAGING_TOKEN',
 ])
 
 /**

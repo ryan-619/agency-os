@@ -126,12 +126,14 @@ const schema = z.object({
     .transform((v) => v !== undefined && ['true', '1', 'yes'].includes(v.toLowerCase())),
 
   /**
-   * Where the Claude Code binary is, when it is not on PATH.
+   * A Claude Code binary to run in place of the one the SDK bundles.
    *
-   * The SDK ships no CLI — it drives one — and looks for `claude` on PATH.
-   * A machine whose only copy arrived with the desktop app has it under
-   * Application Support and nothing on PATH, and the resulting failure reads
-   * like an auth problem rather than a missing file.
+   * Unset — the normal case — the SDK runs the CLI its platform package
+   * bundles, whatever is on PATH (measured 2026-10-22 on 0.3.308: 2.1.308
+   * with no `claude` on PATH), so `npm install` keeps the CLI current with
+   * the SDK. A binary named here is not updated by anything, and must be new
+   * enough for AGENT_MODEL: on 2026-10-22 the API refused Claude Code 2.1.269
+   * for the 5.5 models.
    */
   CLAUDE_CODE_PATH: z.string().optional(),
 
@@ -163,8 +165,10 @@ const schema = z.object({
    * one turn at a time, never the default. A full model id or an alias the
    * CLI resolves. Claude Opus 5.5 by default (2026-10-15): twice Sonnet
    * 5.5's price, for the turns a person says need more. The bare aliases
-   * `sonnet` and `opus` resolve, in the CLI the SDK bundles, to OLDER and
-   * dearer models, so the default names the id.
+   * `sonnet` and `opus` resolved, in the CLI the SDK bundled then (2.1.269),
+   * to OLDER and dearer models; in 2.1.308 they resolve to claude-sonnet-5-5
+   * and claude-opus-5-5 (measured 2026-10-22). The default still names the
+   * id, so a later CLI moving an alias cannot move this model unseen.
    */
   AGENT_DEEP_MODEL: z.preprocess(blankIsUnset, z.string().default('claude-opus-5-5')),
 

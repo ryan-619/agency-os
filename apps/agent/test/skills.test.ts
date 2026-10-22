@@ -8,6 +8,9 @@
  *     settingSources: []          49 commands, pipeline-review present: false
  *     settingSources: ['project'] 50 commands, pipeline-review present: true
  *
+ * Re-measured against CLI 2.1.308 on 2026-10-22, with `skills: 'all'`: 44
+ * and 45 commands, and the same answer.
+ *
  * So the feature costs the project setting source, and the SDK warns that
  * *"Allow rules from settings files can also shadow the callback but are not
  * visible here."*

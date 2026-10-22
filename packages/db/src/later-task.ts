@@ -23,7 +23,19 @@ export const LATER_ASK_AT = '10:00'
 
 export async function laterAskTask(
   db: AgencyDb,
-  args: { readonly orgId: string; readonly contactId: string; readonly companyId: string; readonly body: string; readonly now: Date },
+  args: {
+    readonly orgId: string
+    readonly contactId: string
+    readonly companyId: string
+    readonly body: string
+    /**
+     * When they replied — the day "tomorrow" and "on Monday" are read from,
+     * and the day the task says the reply came. The message's arrival, not
+     * the moment it was recorded (`recordInboundReply`'s `receivedAt`): a
+     * reply read late is still about the day it was written.
+     */
+    readonly repliedAt: Date
+  },
 ): Promise<{ readonly phrase: string; readonly taskId: string } | null> {
   const [row] = await db
     .select({
@@ -38,7 +50,7 @@ export async function laterAskTask(
     .limit(1)
   if (!row) return null
   const zone = row.contactZone ?? row.companyZone ?? LATER_ASK_DEFAULT_ZONE
-  const today = localDateIn(args.now, zone)
+  const today = localDateIn(args.repliedAt, zone)
   if (!today) return null
   const ask = laterAsk(ownWords(args.body), today)
   if (!ask) return null

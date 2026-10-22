@@ -188,11 +188,11 @@ describe('mapping SDK messages to wire events', () => {
   })
 
   /**
-   * The CLI the SDK bundles (2.1.269) predates Sonnet 5.5 and Opus 5.5, and
-   * prices a model it does not know at its $5 / $25 fallback, saying so as
-   * `costBasis: "unknown"` (measured 2026-10-15 against a fake API). The
-   * worker re-prices such an entry from its tokens, so Settings → Spend and
-   * the thread's budget see what the turn cost.
+   * The CLI the SDK bundled until 2026-10-22 (2.1.269) predates Sonnet 5.5
+   * and Opus 5.5, and prices a model it does not know at its $5 / $25
+   * fallback, saying so as `costBasis: "unknown"` (measured 2026-10-15
+   * against a fake API). The worker re-prices such an entry from its tokens,
+   * so Settings → Spend and the thread's budget see what the turn cost.
    */
   it('re-prices a model the CLI could not, from its own tokens', () => {
     const modelUsage = {
@@ -202,8 +202,8 @@ describe('mapping SDK messages to wire events', () => {
       },
     }
     const events = mapSdkMessage(result({ total_cost_usd: 0.045, modelUsage }), ctx)
-    // 1,000 × $2 + 500 × $10 + 30,000 × $0.20 + 2,000 × $2.50, per million.
-    expect(events[0]).toMatchObject({ turnCostUsd: '0.018000' })
+    // 1,000 × $2 + 500 × $10 + 30,000 × $0.10 + 2,000 × $2.50, per million.
+    expect(events[0]).toMatchObject({ turnCostUsd: '0.015000' })
   })
 
   it('keeps the figure the CLI priced from its own list', () => {
@@ -212,6 +212,22 @@ describe('mapping SDK messages to wire events', () => {
     }
     const events = mapSdkMessage(result({ total_cost_usd: 0.045, modelUsage }), ctx)
     expect(events[0]).toMatchObject({ turnCostUsd: '0.045000' })
+  })
+
+  /**
+   * The same tokens through CLI 2.1.308, which lists both 5.5 models: its
+   * result, as read from a fake API on 2026-10-22, is recorded as it came.
+   */
+  it('records what CLI 2.1.308 charged for Sonnet 5.5, which it prices itself', () => {
+    const modelUsage = {
+      'claude-sonnet-5-5': {
+        inputTokens: 1_000, outputTokens: 500, cacheReadInputTokens: 30_000, cacheCreationInputTokens: 2_000,
+        webSearchRequests: 0, costUSD: 0.015, contextWindow: 1_000_000, maxOutputTokens: 128_000, thinkingTokens: 0,
+        canonicalModel: 'claude-sonnet-5-5', provider: 'firstParty', costBasis: 'list',
+      },
+    }
+    const events = mapSdkMessage(result({ total_cost_usd: 0.015, modelUsage }), ctx)
+    expect(events[0]).toMatchObject({ turnCostUsd: '0.015000' })
   })
 
   it.each([
@@ -235,6 +251,42 @@ describe('mapping SDK messages to wire events', () => {
    * answer, and it says nothing about who has to do what. The generic
    * "try again" that followed was worse, because retrying cannot work.
    */
+  /**
+   * 2026-10-22: the API refused CLI 2.1.269 for claude-sonnet-5-5 and every
+   * chat turn failed. Read from CLI 2.1.308 against a fake API answering the
+   * same 400: the frame is `error: 'unknown'` with the API's words as its
+   * text, which read as "Anthropic refused the request (unknown)" and as
+   * worth retrying. Only an update fixes it, so the person is told that.
+   */
+  it('says the worker’s Claude Code is too old for the model, and that retrying cannot help', () => {
+    const refused = {
+      type: 'assistant', parent_tool_use_id: null, uuid: 'u', session_id: 's',
+      error: 'unknown',
+      message: {
+        id: 'm',
+        content: [{ type: 'text', text: 'API Error: 400 Claude Code 2.1.269 does not support this model; version 2.1.280 or newer is required' }],
+      },
+    } as unknown as SDKMessage
+    const events = mapSdkMessage(refused, ctx)
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({ kind: 'error', code: 'chat_account', retryable: false })
+    const message = (events[0] as { message: string }).message
+    expect(message).toMatch(/newer Claude Code than the worker runs \(version 2\.1\.280 or newer\)/)
+    expect(message).toMatch(/npm install/)
+    expect(message).toMatch(/AGENT_MODEL/)
+    // The API's own sentence is read, never shown.
+    expect(message).not.toMatch(/API Error/)
+  })
+
+  it('names no version it cannot read as one', () => {
+    const refused = {
+      type: 'assistant', parent_tool_use_id: null, uuid: 'u', session_id: 's',
+      error: 'unknown',
+      message: { id: 'm', content: [{ type: 'text', text: 'does not support this model; version <script> or newer is required' }] },
+    } as unknown as SDKMessage
+    expect(mapSdkMessage(refused, ctx)[0]).toMatchObject({ code: 'sdk_error', retryable: true })
+  })
+
   it.each([
     ['billing_error', 'chat_account', false, /no credit/i],
     ['authentication_failed', 'chat_account', false, /API key/i],

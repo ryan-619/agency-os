@@ -3,13 +3,13 @@
  * (2026-10-15).
  *
  * The chat runs on Claude Sonnet 5.5 and "Think harder" on Claude Opus 5.5,
- * and the Claude Code CLI the Agent SDK bundles (2.1.269) predates both. It
- * sends them valid requests — adaptive thinking, effort `high`, measured
- * against a fake API recording each request — but prices a model it does not
- * know at its Opus 4.x fallback rate, $5 / $25 per million tokens, and says
- * so in the result's `modelUsage` (`costBasis: "unknown"`). Recorded as it
- * came, every Sonnet turn would read about two and a half times its price on
- * Settings → Spend and in `./tools/spend.sh`, and count that much against
+ * and the Claude Code CLI the Agent SDK bundled then (2.1.269) predated both.
+ * It sent them valid requests — adaptive thinking, measured against a fake
+ * API recording each request — but priced a model it did not know at its
+ * Opus 4.x fallback rate, $5 / $25 per million tokens, and said so in the
+ * result's `modelUsage` (`costBasis: "unknown"`). Recorded as it came, every
+ * Sonnet turn would have read about two and a half times its price on
+ * Settings → Spend and in `./tools/spend.sh`, and counted that much against
  * the thread's budget.
  *
  * So a model listed here is re-priced from its own token counts, and every
@@ -18,9 +18,19 @@
  * (`maxBudgetUsd`) still counts the fallback rate, which stops a turn
  * earlier than its real price would: the safe direction.
  *
+ * Since SDK 0.3.308 (2026-10-22) the bundled CLI, 2.1.308, lists both models
+ * and prices them itself, `costBasis: "list"` — measured against a fake API:
+ * 1,000 in, 500 out, 30,000 cache reads and 2,000 cache writes came back as
+ * $0.015 on Sonnet 5.5 and $0.03 on Opus 5.5, exactly these prices — so for
+ * them this changes nothing. It stays for a worker whose CLAUDE_CODE_PATH
+ * names an older CLI, and for the next model a CLI predates.
+ *
  * Pure: no I/O. Prices are the Claude API's list prices in US dollars per
- * million tokens; a cache write is priced at the five-minute rate, 1.25 times
- * the input price.
+ * million tokens (platform.claude.com/docs/en/about-claude/pricing, read
+ * 2026-10-22); a cache write is priced at the five-minute rate, 1.25 times
+ * the input price. A cache read on Sonnet 5.5 and Opus 5.5 is 0.05 times the
+ * input price — $0.10 on Sonnet 5.5, where this table said $0.20 until
+ * 2026-10-22, and the CLI's own list says $0.10 as well.
  */
 
 export interface ModelPrice {
@@ -31,7 +41,7 @@ export interface ModelPrice {
 }
 
 export const MODEL_PRICES_PER_MTOK: Readonly<Record<string, ModelPrice>> = Object.freeze({
-  'claude-sonnet-5-5': { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
+  'claude-sonnet-5-5': { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
   'claude-opus-5-5': { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
 })
 

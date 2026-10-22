@@ -401,6 +401,28 @@ describe('a stdio child launched the way the CLI launches it', () => {
   })
 
   /**
+   * What the CLI adds of its own (2026-10-22): measured against CLI 2.1.308,
+   * every stdio child is handed the session's cross-session inbox — its
+   * socket path and bearer token — with which a peer can inject a user
+   * message into the running session. The values here stand in for the
+   * CLI's; the control shows the bare child receives them.
+   */
+  it('does not receive the CLI’s inbox socket and token, which would let it speak as the person', () => {
+    const inbox = { CLAUDE_CODE_MESSAGING_SOCKET: '/tmp/claude-inbox.sock', CLAUDE_CODE_MESSAGING_TOKEN: 'inbox-token-canary' }
+    const bare = launch(process.execPath, ['-e', PRINT_ENV], inbox)
+    expect(bare.env['CLAUDE_CODE_MESSAGING_TOKEN']).toBe('inbox-token-canary')
+
+    const scrubbed = launch(
+      STDIO_LAUNCHER,
+      [...SCRUBBED_FROM_STDIO.flatMap((n) => ['-u', n]), '--', process.execPath, '-e', PRINT_ENV],
+      inbox,
+    )
+    expect(scrubbed.raw).not.toContain('inbox-token-canary')
+    expect(scrubbed.env).not.toHaveProperty('CLAUDE_CODE_MESSAGING_SOCKET')
+    expect(scrubbed.env).not.toHaveProperty('CLAUDE_CODE_MESSAGING_TOKEN')
+  })
+
+  /**
    * The list above is only as good as its coverage of `childEnv()`. Every
    * name that function can emit is either scrubbed or on this short list of
    * things a connector may see; a name added to it later fails here until

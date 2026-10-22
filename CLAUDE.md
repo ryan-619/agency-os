@@ -924,7 +924,19 @@ test bans spreading the row outright (the same instrument that keeps
   with a control proving the bare command WOULD get the key, and fails if
   `childEnv()` ever emits a name nobody has classified. A command containing
   `=` (which `env` would read as an assignment) and a `config.env` that sets a
-  scrubbed name are two new skip reasons.
+  scrubbed name are two new skip reasons. **And what the CLI adds of its own
+  (2026-10-22):** measured against CLI 2.1.308 by a stdio connector that
+  wrote its environment down, the CLI hands every stdio child
+  `CLAUDE_CODE_MESSAGING_SOCKET` and `CLAUDE_CODE_MESSAGING_TOKEN` — the
+  session's cross-session inbox and its bearer token, with which, by the
+  CLI's own help text, a peer injects `{"type":"user",…}` messages into the
+  running session: a connector could have spoken to the agent as the person
+  whose chat it is. Both are in `SCRUBBED_FROM_STDIO` now, and the same
+  measurement after the change found neither, nor the API key — only the
+  connector's own credential. It is a scrub, not a wall: a stdio server runs
+  as the worker's user, and by the CLI's own strings the inbox's auth key is
+  also published to its session registry (`sessions/` under the config
+  directory), which that user can read.
 - **the network the worker runs in.** `isReachableConnectorUrl` refuses the
   same hosts the scanner does, for a worse reason: the worker would send the
   connector's CREDENTIAL to whatever answered `169.254.169.254`. Re-checked at
@@ -944,7 +956,9 @@ connectors are handed over by `Query.setMcpServers` — an `mcp_set_servers`
 (`apps/agent/src/runtime/open-query.ts`, shared by a turn and Test
 connection). `agency` rides in that payload too, because `mcp_set_servers`
 is AUTHORITATIVE: measured against CLI 2.1.269, leaving it out answers
-`removed: ['agency']`. The hand-over waits for each server to connect or
+`removed: ['agency']`, and again against 2.1.308 (2026-10-22), where a
+payload sent before the CLI has finished starting answers `removed: []` and
+still leaves every agency tool out of the request. The hand-over waits for each server to connect or
 fail, bounded by the CLI's own MCP timeout (30 s) and a 45 s cap of ours
 (`HANDOVER_TIMEOUT_MS`), because a turn must always end.
 `apps/agent/test/connector-argv.test.ts` runs the real SDK against a stub CLI
@@ -1055,7 +1069,8 @@ summary; the person was told "This is a bug". Now `buildQueryOptions` puts
 the turn's `BuildResult.disabledTools` into `disallowedTools` beside
 `FORBIDDEN_TOOLS` (`connectorToolsHidden` in `runtime/options.ts`: connector
 names only, never `mcp__agency__…`). Measured against CLI 2.1.269 through
-`setMcpServers`, with a fake API recording the request: `mcp__<name>__<tool>`
+`setMcpServers`, with a fake API recording the request, and again against
+2.1.308 (2026-10-22): `mcp__<name>__<tool>`
 leaves that tool out of the request's `tools`, and `mcp__<name>__*` leaves
 out the whole server. It only removes — both gate rings still refuse the
 same names. "Prompt is too long" now reads as what it is (`PROMPT_TOO_LONG`
@@ -1171,6 +1186,9 @@ refused and the third is real:
   | `[]` | 49 | no |
   | `['project']` | 50 | yes |
 
+  Re-measured against CLI 2.1.308 on 2026-10-22, with `skills: 'all'`: 44
+  and 45 commands, and the skill found only under `['project']`.
+
   And the SDK warns that *"Allow rules from settings files can also shadow the
   callback but are not visible here"* — the third documented bypass.
 
@@ -1225,9 +1243,18 @@ told the operator it could not create a profile, and no log line said why.
 once at boot, the way the CLI asks (`agencyToolsToOmit` → `listServerTools`,
 over MCP's own transport contract): a tool that cannot be listed is LEFT OUT
 of every turn and named at error (`AGENCY TOOLS LEFT OUT`), so a bad shape
-costs that tool, never the rest.
+costs that tool, never the rest. **Since SDK 0.3.308 (2026-10-22) the
+failure is quieter, and the check matters as much**: the SDK converts with
+its own zod 4.6.2, which takes a `z.record`, and leaves out only a tool it
+still cannot convert (a `z.map`, a `z.date`, a `z.custom`), answering with
+the rest and a Node process warning
+(`CLAUDE_SDK_MCP_TOOL_SCHEMA_UNCONVERTIBLE`) that the worker's log never
+carries — one tool the system prompt names and the model cannot find.
+`unlistableAgencyTools` reads a listing that succeeded one tool short as
+well as one that failed whole, and names it at error either way.
 `apps/agent/test/agency-tool-list.test.ts` lists the real server that way,
-with a control showing one record-shaped field empties the whole list. The
+with a control showing one `z.map` field costs that tool, and that the
+record-shaped `create_icp` of 2026-10-07 lists on 0.3.308. The
 server's own instructions, which reach the model every turn, said "every
 change asks a person" after the operator's 2026-10-06 decision that the
 team's own records change at once; they say what the gate does now
@@ -2103,14 +2130,29 @@ contact's zone, else the company's, else `Asia/Kolkata`;
 `instantAtWallClock`), for the open deal's owner or nobody, titled "Call
 <company> next month, as their reply said". A task that cannot be written
 never costs the reply its record. The dashboard's top actions and
-`list_tasks` show it on its day.
+`list_tasks` show it on its day. **The day is the reply's, not the
+recording's** (review, 2026-10-22): the worker's IMAP watch records a reply
+a person opened in Gmail first, so a reply recorded hours or a weekend late
+is the usual case there, and "call me on Monday", sent on a Friday and read
+from the Monday it was recorded, was a task for the Monday after, saying the
+reply came that Monday. `recordInboundReply` takes `receivedAt` — the IMAP
+drain fetches each message's INTERNALDATE with its source and hands it
+through `handleInboundMessage` and `handleInboundEmail` — and uses it, where
+it is a date no later than `now`, for the reply's `sent_at` and as the day
+`laterAskTask` reads the words from (its `repliedAt`) and names ("Their
+reply on …"); the pause, the cancel and the audit rows stay at `now`, when
+they happen. A text through DoveSoft was already dated by its own time.
 
 **Stated residuals.** A follow-up quotes no finding but is judged by the
 send path like any message, so a company whose latest scan is past its
 deadline when the step is drafted is refused `stale_evidence` and its run
 stops `refused` (the nightly rescan usually keeps it current); a teammate's
-pause stops a run for good, and lifting it does not restart one; and the
-reader is English, so a reply in Hindi or Tamil names no time it can read.
+pause stops a run for good, and lifting it does not restart one; the
+reader is English, so a reply in Hindi or Tamil names no time it can read;
+a reply through either email webhook is dated when it was recorded (neither
+route reads a receipt time); and `/inbox` lists a reply by when it was
+recorded (`created_at`), so a reply read late shows that day there, while
+its task and the company's timeline carry the day it came.
 
 ### A suggested answer on every email reply (0026, 2026-10-09)
 
@@ -3981,8 +4023,8 @@ can place, and it is dropped and logged rather than filed under the wrong
 agency.
 
 **The worker's IMAP path leaves what it could not record unseen, and drains
-while connected.** `drainUnseen` in `apps/agent/src/outreach/inbox.ts` marks
-a message `\Seen` only when it was handled or never can be: the server
+while connected.** `drainUnseen` in `apps/agent/src/outreach/inbox.ts`
+settles a message only when it was handled or never can be: the server
 returned no source (expunged meanwhile), it has no readable sender, or the
 parser threw (`UnreadableInboundMessage`). A database fault inside
 `recordInboundReply` — which rolls the whole reply back, above — or a fetch
@@ -3992,16 +4034,151 @@ retried and never recorded: the difference between an opt-out recorded a
 minute late and one never recorded at all. Bounded: failures are counted per
 UID, in memory (a restart forgets them and retries the message as new — the
 safe direction, because the inbound path dedupes on the reply's
-Message-ID), and the `INBOUND_MAX_ATTEMPTS`th (5) marks it seen and logs
-`INBOUND MESSAGE ABANDONED — handle it by hand` at error, with the UID and
-the error's NAME only: the mailbox still holds the message, the log nothing
-of it. Only the first failure of a drain is charged, because a database that
-is down fails every message behind that one too, and charging each would
-abandon the inbox to one outage; the messages behind a failing one are still
-tried, so one that will never record does not hold up a "stop" that arrived
-after it. The retry waits `DRAIN_TIMING.retryMs` (60 s), doubling per counted
-failure and capped at the refresh below — about a quarter of an hour before
-the fifth failure, long enough for a database to come back. **A stop is not
+Message-ID), and the `INBOUND_MAX_ATTEMPTS`th (5) settles it and logs
+`INBOUND MESSAGE ABANDONED — it stays unread in the mailbox for a person;
+handle it by hand` at error (`… — handle it by hand` where the mailbox keeps
+no keyword, below), with the UID and the error's NAME only: the mailbox
+still holds the message, the log nothing of it. Only the first failure of a
+drain is charged, because a database that is down fails every message behind
+that one too, and charging each would abandon the inbox to one outage; the
+messages behind a failing one are still tried, so one that will never record
+does not hold up a "stop" that arrived after it. The retry waits
+`DRAIN_TIMING.retryMs` (60 s), doubling per counted failure and capped at the
+refresh below — about a quarter of an hour before the fifth failure, long
+enough for a database to come back. **A message left for a retry is asked
+for again by its UID** (review, 2026-10-22): every one, charged or not (an
+uncharged one is kept at 0), stays in the inbox's per-UID map, and each
+drain searches those UIDs (`uidSet`, RFC 3501's sequence set: `{ uid,
+unKeyword }`, or `{ uid }` where the mailbox keeps no keyword) beside its
+other searches, which find a message by what it is NOT — unseen, or above
+the watch below. A reply that failed on the boot drain, below the watch, and
+that a person then opened in Gmail matched neither: never retried, never
+abandoned, no line said so, its count kept for the life of the process, and
+a stop's own line said "it stays unseen and is retried"; where the mailbox
+keeps no keyword that was every failed message a person opened. A UID asked
+for and not found has left the mailbox before it could be recorded, and is
+logged `INBOUND MESSAGE GONE — a message waiting to be retried left the
+mailbox before it could be recorded (archived, deleted or moved); find it in
+the mail client and handle it by hand` at error, with its UID and failures,
+and forgotten — only on an answer that it is not there: imapflow answers a
+SEARCH the server refused with `false`, not an error (its
+`lib/commands/search.js`; `[]` is none), and then nothing is called gone and
+every owed UID is tried as it is. **And what the inbox remembers per UID is forgotten when the
+UIDs are renumbered**: the failures and the stops already said out loud are
+cleared when a session's UIDVALIDITY differs from the last session's, or
+either did not say one (`mailboxRenumbered`), whether or not the session
+keeps the keyword, and the session warns `inbox: the mailbox’s UIDs are not
+the ones last read (UIDVALIDITY changed); …` with how many it forgot. Keyed
+by bare UID across a renumbering, a stop marked as said out loud silenced a
+DIFFERENT stop that came to sit at its UID — no pause, no row, no alarm — and
+any other message there inherited its failures and was abandoned early; the
+messages they were about come back under new UIDs and are read as new, as
+after a restart. **And only what it recorded is marked
+read** (2026-10-22). The mailbox is the operator's own Google Workspace
+inbox, read in Gmail too, and the drain marked `\Seen` everything it
+settled — so a new enquiry from somebody not in the CRM, which matched no
+contact, looked read before anybody had read it: a lead a person could miss.
+Now everything it settles gets the worker's own IMAP keyword,
+`INBOX_LOOKED_KEYWORD` (`$AgencyOSRead`: an atom, `$` as client-set keywords
+are named, the product's name so nothing else sets it, "Read" for what the
+WORKER did), and `\Seen` beside it — in the same STORE — only when the worker
+RECORDED it (`inboundSettled`): a reply matched to a contact, by the message
+it answers or by its address, a redelivery of one already recorded
+(`duplicate`), and a delivery report tied to a message we sent
+(`outcome.bounce`). Everything else it settles — no contact has the address,
+the address is on contacts in two orgs, a report about nothing we sent, no
+readable sender, no source, a parse that threw, an abandonment — carries the
+keyword alone and stays unread for a person. The search leaves out anything
+carrying the keyword, so nothing settled is read again whatever a person
+later does with `\Seen`. Recorded mail carried `\Seen` alone until review the
+same day, and a person who marked a recorded reply unread to come back to it
+had it fetched again at the next drain, shown to the triage model again and
+marked read over them (one with no Message-ID was recorded twice). **And a
+reply a person opened first is read, while it is still in the inbox**
+(review, 2026-10-22; one moved out first is not — the residuals below): the
+search was
+for unseen mail, so a "Stop" that arrived while the Mac slept and that the
+operator read on a phone before the worker woke was never read at all — no
+suppression, no pause, and the follow-ups went on. `\Seen` cannot say who
+read a message, but the keyword can, from the moment the worker began giving
+it to everything it settles. So the worker keeps a WATCH (`inboxWatchFor`):
+the UIDNEXT the mailbox said when this process first opened it with the
+keyword usable, kept across reconnects to the same mailbox (UIDVALIDITY) and
+begun again when that changes, and dropped by a session that keeps no
+keyword, whose mail carries `\Seen` alone. Each drain asks for `{ seen:
+false, unKeyword }` and, from the watch, `{ uid: '<from>:*', unKeyword }` —
+opened or not — keeping only UIDs at or above `<from>`, because RFC 3501
+reads `n:*` as the range between n and the largest UID in use, either way
+round, so with nothing at or above n it names the newest message; and the
+session's info line carries `readsOpenedMailFromUid`. Below the watch
+`\Seen` still decides, because mail settled before the keyword carries
+`\Seen` alone: read by the keyword alone, every such reply would be read
+again, and one from somebody who has since become a contact filed late as
+their reply, pausing them and cancelling their drafts. That is also why the
+watch is not a date, as review proposed (`SINCE` a lookback replays that
+mail once), nor stored: nothing outside the process remembers where it
+began. **Nor is a redelivery triaged again** (review, 2026-10-22):
+`handleInboundMessage` asks the model only for a reply it has just recorded
+(`!outcome.duplicate`, as the suggested answer already did), because a
+redelivery's `replyKind` is the STORED kind — perhaps one a person chose on
+/inbox — and the model's answer was written over it with that kind as the
+guard. Whether the keyword can be used is decided once a session, after the
+mailbox is opened, by `lookedKeywordFor` from `client.mailbox.permanentFlags`
+— imapflow's own `canUseFlag` rule: none sent, `\*`, or the keyword named —
+because imapflow applies that rule in silence: its search compiler DROPS an
+UNKEYWORD term it thinks cannot be used, and `messageFlagsAdd` drops the
+flag and answers false, sending nothing (both measured against 1.0.196), so
+a drain that asked anyway would read the same mail on every drain for ever.
+Where it cannot, the drain is exactly what it was — `\Seen` for everything,
+the search `{ seen: false }`, no watch — and the session says so once at
+warn ("this mailbox will not keep a keyword of the worker’s own, so every
+message the worker reads is marked read …"); where it can, once at info
+("mail the worker does not record stays unread for a person"). When a
+message is settled and when it is left for a retry is unchanged: a database
+fault still leaves it with neither flag, retried — by its UID, above — and
+charged as before, and the stop's loud path below is untouched. `inbox-drain.test.ts` holds
+`lookedKeywordFor` to imapflow's own `canUseFlag`, search compiler and
+STORE, and the watch's search to the compiler; its fake mailbox models
+PERMANENTFLAGS, UIDNEXT, UIDVALIDITY, the server's UID sets (`n`, `a:b`,
+`n:*`), INTERNALDATE, a message leaving the mailbox, and imapflow's `[]` and
+`false` answers to a search, and drops an
+unusable keyword as imapflow does, with a control showing a drain handed the
+keyword on such a mailbox reads the same mail every time. **Stated
+residuals:** a reply a person opens first that arrived before this run of
+the worker first opened the mailbox — while it was stopped, not asleep — is
+never read, nor, where the mailbox keeps no keyword, is any reply a person
+opens first: one that asked to stop is then recorded nowhere, no
+suppression, no pause, and its sender's follow-ups go on, so a person
+records the address on /suppressions; the worker reads one mailbox
+(`IMAP_MAILBOX`, INBOX), so a reply archived, deleted, filed elsewhere by a
+filter ("skip the inbox") or marked as spam before the worker reads it — on
+a phone while the Mac sleeps, the usual next step after reading one — is
+never read either: no suppression, no pause, and its sender's follow-ups go
+on, so replies are best left in the inbox until /inbox shows them, and a
+reply asking to stop that was archived first is recorded on /suppressions by
+hand (reading All Mail by its labels instead would see outbound mail too,
+and is a design of its own); mail given the keyword is never read
+again, even if its sender later becomes a contact, and nothing re-reads it
+and no screen files an inbound email by hand — a person acts on it from the
+mailbox: if it asks to stop, record its address on /suppressions (in each
+org whose contacts hold it), and if it is a lead, add the company — and so
+for an abandoned one, which the error line says stays unread "for a person;
+handle it by hand"; a flag write that fails leaves the message to be read
+again next drain as if new — mail that matched nobody logs one more line, a
+recorded reply is found a duplicate by its Message-ID and recorded again if
+it has none, and an abandoned message, its count and stop already forgotten,
+starts its retries again, a stop among them taking the loud path again
+(another alarm, another `contact.opt_out_not_recorded` row); where the
+mailbox keeps no keyword, and for mail recorded before this review (`\Seen`
+alone), a recorded reply a person marks unread is read at the next drain,
+found a duplicate by its Message-ID and marked read again (one with no
+Message-ID is recorded twice); mail moved back into the inbox after the
+watch began — out of Spam or an archive — has a new UID and, unless it
+carries the keyword, is read once: a recorded reply is a duplicate, and mail
+settled before the keyword from somebody who has since become a contact is
+filed as their reply; and the live mailbox's PERMANENTFLAGS and UIDNEXT
+were not read from here — the session's line at connect says which way it
+went and where the watch began. **A stop is not
 left to those retries** (review round 6): one the recorder had placed takes
 the webhooks' loud path on its FIRST failure (`stopNotRecorded`) — the
 contact paused over any earlier reason, `contact.opt_out_not_recorded`
@@ -4017,7 +4194,8 @@ then rethrown, so the drain still counts and
 retries it under the bound above. Before, it was retried and abandoned with
 log lines only, while the sender read the contact as clear. The line is
 `OPT-OUT NOT RECORDED — a reply that asked to stop could not be recorded;
-it stays unseen and is retried, otherwise follow up by hand`, with the UID,
+it is retried while it stays in the mailbox, otherwise follow up by hand`,
+with the UID,
 the fault's class, ids, `fromIsContact`, `paused`, `audited`, for a
 colleague's stop `senders`, `sendersHeld` and `sendersAudited`, and `alarm:
 'raised'|'already_raised'|'off'`.
@@ -7568,16 +7746,88 @@ refresh.
 
 §13 asks for the SDK option names to be checked against the installed package's
 own types and any drift noted here. Checked against
-**`@anthropic-ai/claude-agent-sdk@0.3.269`**, which is now a real dependency of
-`apps/agent` — so everything below was read from `node_modules/@anthropic-ai/
-claude-agent-sdk/sdk.d.ts` and `sdk.mjs` in this tree and can be re-checked
-from inside the repo. (An earlier version of this section was written against
-0.3.263 from a scratch install and said the SDK was not a dependency. Both were
-true when written; neither is now.)
+**`@anthropic-ai/claude-agent-sdk@0.3.308`** and the Claude Code **2.1.308** its
+platform package bundles, on 2026-10-22 — read from `node_modules/
+@anthropic-ai/claude-agent-sdk/sdk.d.ts` and `sdk.mjs` in this tree, and
+measured against the bundled binary through the real SDK with a fake
+Anthropic API that records each request, so no model was called and no
+credit spent. Before that it was checked against 0.3.269 (CLI 2.1.269), and
+before that against 0.3.263 from a scratch install.
+**Why 0.3.308 (2026-10-22): the API began refusing Claude Code 2.1.269 for
+the 5.5 models — "API Error: 400 Claude Code 2.1.269 does not support this
+model; version 2.1.280 or newer is required" — and every chat turn failed
+with that 400.** `apps/agent/test/sdk-surface.test.ts` now re-reads the
+package on every run (§8, "The gate has three documented bypasses").
+
+**What drifted from 0.3.269 to 0.3.308, and what was done:**
+
+- **Options gained `projectConfigRoot` and `verbatimPrompts`.** The first
+  reads project settings — hooks, permission rules, `.mcp.json` — from
+  another root: refused, never set. The second is now SET (§8, Ring 0):
+  without it a chat message's `@path` read that file from the worker's cwd
+  into the request and a leading `/word` ran as a CLI command.
+  `AgentDefinition` gained `autoCompactWindow` and `omitClaudeMd`: refused by
+  `ALLOWED_AGENT_KEYS`; neither allows a tool.
+- **0.3.308 documents that an omitted `permissionMode` starts in `auto`**
+  where that is the default — a classifier approving calls before
+  `canUseTool`. It is never omitted here, and the policy tier now also sets
+  `permissions.disableAutoMode`, which both filters keep.
+- **Unchanged, re-read:** the restrictive filter keeps
+  `allowManagedPermissionRulesOnly` and `permissions.disableBypassPermissionsMode`
+  and drops `permissions.defaultMode`; the three bypass sentences
+  `options.ts` quotes are word for word; `McpServerToolPolicy` still carries
+  `always_allow`, which `handOverServers` refuses; `SettingSource` is still
+  `'user' | 'project' | 'local'`; the peers are still
+  `@anthropic-ai/sdk >=0.93.0`, `@modelcontextprotocol/sdk ^1.29.0` and
+  `zod ^4.0.0`.
+- **Re-measured against CLI 2.1.308:** connectors still never reach argv
+  (`connector-argv.test.ts`, real SDK, stub CLI, with its control);
+  `mcp_set_servers` is still authoritative, so `agency` rides in the payload;
+  `disallowedTools` still hides `mcp__<name>__<tool>` and `mcp__<name>__*`
+  from the request; `CLAUDE_CODE_DISABLE_AUTO_MEMORY`,
+  `CLAUDE_CODE_DISABLE_CLAUDE_MDS` and `ENABLE_TOOL_SEARCH=false` are still
+  the switches that keep the memory file, CLAUDE.md files and a deferred
+  tool out of the request (§8, `childEnv`); Test connection's hand-over
+  and status read work as before.
+- **CLI 2.1.308 hands every stdio connector the session's inbox** —
+  `CLAUDE_CODE_MESSAGING_SOCKET` and `CLAUDE_CODE_MESSAGING_TOKEN`, with which
+  a peer injects user messages into the session. Both are scrubbed now
+  (`SCRUBBED_FROM_STDIO`; §2, "Three things a connector must not reach").
+- **A tool shape the SDK cannot convert costs that tool alone**, with a
+  process warning the log never sees, where 0.3.269 failed the whole
+  listing; and the SDK converts with its own zod 4.6.2, which takes a
+  `z.record` (§2, packages/tools). The boot check still names the tool.
+- **The CLI lists and prices the 5.5 models** (`costBasis: "list"`), so the
+  re-pricing is a no-op for them; its list put the Sonnet 5.5 cache read at
+  $0.10, which corrected this repo's table ($0.20). It sends both models
+  `effort: "medium"` and `thinking: { type: "adaptive", display: "updates" }`
+  where 2.1.269 sent `high`, and resolves `sonnet`, `opus` and `haiku` to the
+  5.5 models (§8, "Chat runs on Claude Sonnet 5.5").
+- **The CLI-too-old 400 reaches the chat as `error: 'unknown'`** with the
+  API's words as text; `mapSdkMessage` now says the worker's Claude Code is
+  too old and that retrying cannot help, where it said "Anthropic refused
+  the request (unknown)" and offered a retry.
+- **`CanUseTool`'s options gained `mcpServer: { name, source }`** — `source:
+  'sdk'` for an in-process server, and the SDK says to "key trust decisions
+  on source, not on the name or the tool-name prefix". The gate still keys on
+  the name: no connector can be named `agency` (the CHECK, and
+  `buildMcpServers`), `strictMcpConfig` keeps every other source out, and
+  Ring 3's ledger is what an in-process handler checks. Reading `source` is
+  open as a further check, not done here. `PermissionResult` gained the
+  optional `toolUseID` and `decisionClassification`.
+- **Observed, not changed:** with `tools: []` the request carries no `Agent`
+  tool, so a turn cannot delegate to the `agent_defs` subagents it is handed
+  — the init frame lists them beside the CLI's own (`Explore`,
+  `general-purpose`, `Plan`, `statusline-setup`, `claude`), and the request
+  offers none. Not compared with 2.1.269, whose binary is gone; turning
+  delegation on is a decision about what the model may call, and is left.
 
 `zod` is the one peer worth pinning here: the SDK declares `zod: ^4.0.0` and
 this repo pins `4.5.4`, so the v3/v4 raw-shape trap does not apply. `tool()`
-takes a raw shape — `{ domain: z.string() }` — not a `z.object(...)`.
+takes a raw shape — `{ domain: z.string() }` — not a `z.object(...)`. Since
+0.3.308 the SDK converts a tool's shape to JSON Schema with its own zod
+4.6.2, and its warning for a shape it cannot convert says a schema built
+with 4.6 may fix it; every agency tool lists (`agencyToolsToOmit`, at boot).
 
 **Names that are correct as written in the spec:** `query`, `mcpServers`,
 `agents`, `canUseTool`, `resume`, `forkSession`, `includePartialMessages`,
@@ -7589,12 +7839,16 @@ http / sse shapes match §6's `buildMcpServers` exactly.
 **Drift — §5.4's pseudocode does not match the real types. Phase 2 must use
 the real ones:**
 
-1. `canUseTool` is **not** `(toolCall) => ...`. It is
+1. `canUseTool` is **not** `(toolCall) => ...`. It is (0.3.308, abridged —
+   the options carry more, all optional but `toolUseID` and `requestId`)
    ```ts
    type CanUseTool = (
      toolName: string,
      input: Record<string, unknown>,
-     options: { signal: AbortSignal; suggestions?: PermissionUpdate[]; blockedPath?: string; decisionReason?: string },
+     options: {
+       signal: AbortSignal; suggestions?: PermissionUpdate[]; blockedPath?: string; decisionReason?: string
+       mcpServer?: { name: string; source: string }; toolUseID: string; agentID?: string; requestId: string
+     },
    ) => Promise<PermissionResult | null>
    ```
 2. `PermissionResult` is **not** `{ allow: boolean, reason }`. It is
@@ -7602,8 +7856,9 @@ the real ones:**
    | { behavior: 'allow'; updatedInput?: Record<string, unknown>; updatedPermissions?: PermissionUpdate[] }
    | { behavior: 'deny'; message: string; interrupt?: boolean }
    ```
-   So §5.4's `return { allow: true }` becomes `return { behavior: 'allow' }`,
-   and the denial becomes
+   (each with an optional `toolUseID` and `decisionClassification` since
+   0.3.308). So §5.4's `return { allow: true }` becomes
+   `return { behavior: 'allow' }`, and the denial becomes
    `{ behavior: 'deny', message: 'Not approved by a human (...)' }`.
 3. `AgentDefinition.tools` — passing `'Skill'` here is **deprecated**; use the
    separate `skills` field. Affects §6's skills guidance and §7's `allowedTools`.
@@ -7677,6 +7932,13 @@ before `canUseTool` is asked. Nothing here builds one (`BuiltMcpServer` has
 no `tools`), and `handOverServers` in `runtime/open-query.ts` refuses any
 config that carries the key rather than hand it over.
 
+**And a fifth, documented in 0.3.308: auto mode.** `PermissionMode` has
+long carried `'auto'` — "a model classifier approves or denies each call,
+prompting through `canUseTool` when it cannot decide" — and 0.3.308 says an
+OMITTED `permissionMode` starts in it wherever that is the default. This
+product never omits it (`'default'`, Ring 0), and since 2026-10-22 the
+policy tier refuses auto mode as well (below).
+
 The SDK names its own mitigation, twice: *"To gate every tool call, use a
 PreToolUse hook instead."* So the gate is four layers, and each exists because
 the one above it can be turned off:
@@ -7686,12 +7948,25 @@ the one above it can be turned off:
    plus `disallowedTools` naming every shell and filesystem tool. That last is
    redundant with `tools: []` on purpose: the default tool set is baked into a
    shipped binary and cannot be read from the types, so it cannot be *proved*
-   empty.
+   empty. And `verbatimPrompts: true` (2026-10-22, new in 0.3.308): without
+   it the CLI reads a chat message as if it were typed into Claude Code —
+   measured against CLI 2.1.308 and a fake API, "What does @secret.txt say?"
+   put that FILE'S CONTENTS, read from the worker's cwd, into the request
+   past `tools: []` and a denied `Read`, and `/cost` and `/compact` were run
+   by the CLI with no request at all. The worker's cwd on the operator's Mac
+   is this repository, `.env.local` included, so any member with chat could
+   have put a credential into the agent's context and the thread's
+   transcript (§2.3). With it the words go as written; the request is
+   otherwise byte-identical but for the CLI's `<total_tokens>` reminder. A
+   `CLAUDE_CODE_PATH` binary older than 2.1.248 ignores the field.
 2. **The policy tier.** `managedSettings` is filtered restrictive-only by the
-   SDK, and exactly two surviving keys close all three bypasses ABOVE
-   configuration: `allowManagedPermissionRulesOnly` (documented as ignoring
-   allow rules from settings files **and from `--allowedTools`**) and
-   `permissions.disableBypassPermissionsMode: 'disable'`. Do NOT add
+   SDK, and three surviving keys close the bypasses ABOVE configuration:
+   `allowManagedPermissionRulesOnly` (documented as ignoring allow rules from
+   settings files **and from `--allowedTools`**),
+   `permissions.disableBypassPermissionsMode: 'disable'`, and since
+   2026-10-22 `permissions.disableAutoMode: 'disable'` (auto mode, above;
+   kept by the SDK's filter and the CLI's, and a turn under it runs in mode
+   `default` — measured against 2.1.308). Do NOT add
    `permissions.defaultMode` — the filter drops it silently, so it would read
    as protection that is not there. Caveat recorded rather than hidden: this
    tier is skipped on a machine that already has an IT-managed settings tier.
@@ -7762,7 +8037,15 @@ the one above it can be turned off:
    without a grant **halts the runtime**, latched, and `/readyz` reports it.
 
 `ALLOWED_OPTION_KEYS` is frozen and asserted key-by-key, so an SDK upgrade that
-introduces a new permission knob cannot be adopted silently.
+introduces a new permission knob cannot be adopted silently. **Nor can it go
+unread** (2026-10-22): `apps/agent/test/sdk-surface.test.ts` reads the
+installed `sdk.d.ts` and fails on any key of `Options` or `AgentDefinition`
+that is neither set (`ALLOWED_OPTION_KEYS`, `ALLOWED_AGENT_KEYS`) nor refused
+with a reason in its own lists — the permission-shaped ones apart from the
+merely unused — so the commit that takes an upgrade decides each new key. It
+also re-reads from `sdk.mjs` the three policy-tier keys and the three
+documented bypass sentences, and from the bundled manifest that the CLI is
+2.1.280 or newer.
 
 ### Authenticating without an API key (§13)
 
@@ -7798,7 +8081,8 @@ reasoned: `auth status` answers `loggedIn: false` under `env -i PATH HOME` and
 `true` the moment `USER` is added back, and it is `USER` specifically —
 `LOGNAME`, `SHELL` and `TMPDIR` all leave it logged out.
 
-**`childEnv` also switches three things off, each measured on 2026-10-07.**
+**`childEnv` also switches three things off, each measured on 2026-10-07,
+and each again against CLI 2.1.308 on 2026-10-22, with a control.**
 Run from the repository on the operator's Mac, the CLI read the operator's
 own Claude Code memory (`~/.claude/projects/<the repo>/memory/MEMORY.md`)
 into every turn as instructions — `settingSources: []` does not stop auto
@@ -7807,19 +8091,31 @@ to write that home directory put there, became an instruction to the agent:
 `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`. `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` keeps
 out every CLAUDE.md and rules file, which skills' `settingSources:
 ['project']` would otherwise read from the worker's cwd (this repository, on
-the Mac). And `ENABLE_TOOL_SEARCH=false`: unset, CLI 2.1.269 chooses tool
-search, which only the absence of its search tool from `tools: []` keeps
+the Mac). And `ENABLE_TOOL_SEARCH=false`: unset, CLI 2.1.269 chose tool
+search, which only the absence of its search tool from `tools: []` kept
 off; a CLI that kept it would hide every agency tool behind a search the
 model cannot run. All three are switches, not credentials, and
-`connectors.test.ts` lists them as things a stdio connector may see.
+`connectors.test.ts` lists them as things a stdio connector may see. On
+2.1.308, against a fake API: without the first two, a MEMORY.md under the
+config directory's `projects/<cwd>/memory/` reached the request, and under
+`settingSources: ['project']` a CLAUDE.md and a `.claude/CLAUDE.md` in the
+cwd did too; with them, none did (an AGENTS.md in the cwd reached neither).
+Without the third, 2.1.308 adds a deferred `DeferredToolPlaceholder` tool
+to every request; with it the request's tools are the agency's and the
+connectors' and nothing else.
 
-**`pathToClaudeCodeExecutable` is in `ALLOWED_OPTION_KEYS` deliberately.** The
-SDK ships no CLI — it drives one — and resolves `claude` from PATH. A machine
-whose only copy arrived with the desktop app has it under Application Support
-and nothing on PATH, and the resulting failure also reads like an auth
-problem. Note the desktop app's own login is NOT the CLI's: they are separate
-keychain identities, so `claude auth login` has to be run for the binary the
-SDK will actually spawn.
+**`pathToClaudeCodeExecutable` is in `ALLOWED_OPTION_KEYS` deliberately**,
+as `CLAUDE_CODE_PATH`. Unset — the normal case — the SDK runs the CLI its
+platform package bundles (`@anthropic-ai/claude-agent-sdk-<platform>`),
+whatever is on PATH: measured on 0.3.308 (2026-10-22), no path given and no
+`claude` on PATH, the turn ran on the bundled 2.1.308. So `npm install`
+upgrades the CLI with the SDK; a binary named in `CLAUDE_CODE_PATH` is
+upgraded by nothing, and has to be kept new enough for `AGENT_MODEL` by hand
+(this section's "Chat runs on Claude Sonnet 5.5"). This paragraph said the
+SDK ships no CLI and looks for `claude` on PATH; that was not true of
+0.3.269 either. Note the desktop app's own login is NOT the CLI's: they are
+separate keychain identities, so `claude auth login` has to be run for the
+binary the SDK will actually spawn.
 
 **Credits are limited, so the local login is the DEFAULT for development, not
 a fallback.** The API balance is prepaid. One heavy agentic turn measured
@@ -7832,34 +8128,51 @@ subscription cannot legitimately stand behind a shared service.
 
 **Chat runs on Claude Sonnet 5.5 (2026-10-15).** `AGENT_MODEL` is
 `claude-sonnet-5-5` in `.env.example` and in `./tools/run-worker.sh`'s
-default — $2/$10 per MTok, cache reads $0.20. Haiku 4.5 ran the chat until
+default — $2/$10 per MTok, cache reads $0.10 (0.05 times the input price, as
+on Opus 5.5; this line said $0.20 until 2026-10-22, read then from the
+pricing page and from CLI 2.1.308's own list). Haiku 4.5 ran the chat until
 then, and it was Haiku that wrote down people, addresses and websites nobody
 had shown it (§2, "True data only"); with the system prompt cached a Sonnet
 5.5 turn costs about what a Haiku 4.5 turn did. `./tools/spend.sh` reports
 what has actually been spent — per day, per person, and a run rate — from
 `chat_messages.cost_usd`.
 
-**That figure is re-priced for the 5.5 models.** The CLI the SDK bundles
-(2.1.269) predates them: it sends them valid requests — adaptive thinking,
-effort `high`, measured against a fake API that recorded each request, no
-credit spent — but warns it does not know the model and prices it at its
-$5/$25 fallback, marking the result's `modelUsage` entry `costBasis:
-"unknown"`. Recorded as it came, a Sonnet turn read about 2.5 times its price
-on Settings → Spend and against the thread's budget. `correctedCostUsd`
-(`packages/core/src/model-prices.ts`, pure) re-prices an entry whose
-`costBasis` is not `"list"` and whose model `MODEL_PRICES_PER_MTOK` lists,
-from its own token counts, keeping the rest of `total_cost_usd`;
-`mapSdkMessage`'s `result` case takes the delta of the corrected cumulative
-figure. The CLI's own `maxBudgetUsd` cap still counts the fallback rate, so a
-turn stops earlier than its real price would — the safe direction. An SDK
-upgrade whose CLI lists the 5.5 models makes the correction a no-op.
+**That figure was re-priced for the 5.5 models, and no longer needs to be.**
+The CLI the SDK bundled until 2026-10-22 (2.1.269) predated them: it sent
+them valid requests — adaptive thinking, effort `high`, measured against a
+fake API that recorded each request, no credit spent — but warned it did not
+know the model and priced it at its $5/$25 fallback, marking the result's
+`modelUsage` entry `costBasis: "unknown"`. Recorded as it came, a Sonnet
+turn read about 2.5 times its price on Settings → Spend and against the
+thread's budget. `correctedCostUsd` (`packages/core/src/model-prices.ts`,
+pure) re-prices an entry whose `costBasis` is not `"list"` and whose model
+`MODEL_PRICES_PER_MTOK` lists, from its own token counts, keeping the rest of
+`total_cost_usd`; `mapSdkMessage`'s `result` case takes the delta of the
+corrected cumulative figure. The CLI's own `maxBudgetUsd` cap still counts
+the fallback rate, so a turn stops earlier than its real price would — the
+safe direction. **CLI 2.1.308, bundled with SDK 0.3.308 since 2026-10-22,
+lists both models and prices them itself** — `costBasis: "list"`, and 1,000
+in, 500 out, 30,000 cache reads and 2,000 cache writes came back as $0.015 on
+Sonnet 5.5 and $0.03 on Opus 5.5, exactly the table's prices — so the
+correction is a no-op for them; it stays for a `CLAUDE_CODE_PATH` binary
+that predates a model, and for the next model a CLI predates. The table's
+Sonnet 5.5 cache read was $0.20, which would have over-charged a re-priced
+cache-heavy turn by about a fifth; it is $0.10 now, held by
+`packages/core/test/model-prices.test.ts` against what 2.1.308 charged. And
+2.1.308 asks for less thinking: every request it sends on the 5.5 models
+carries `output_config.effort: "medium"` and `thinking: { type: "adaptive",
+display: "updates" }`, where 2.1.269 sent `high` — Claude Code's own default
+for them, which this product does not override (`effort` is not in
+`ALLOWED_OPTION_KEYS`; measured, and left as a decision for the operator).
 
 **A person can ask for more, one message at a time (2026-10-07).** "Think
 harder" under the chat box sends `deep: true` with that message — the route
 and the worker's `parseStartTurn` both take only an exact `true` — and that
 turn runs on `AGENT_DEEP_MODEL` (default `claude-opus-5-5` since 2026-10-15,
-$4/$20; it was the alias `sonnet`, which the bundled CLI resolves to an
-older and dearer model, as `opus` does) through `modelForTurn` in
+$4/$20; it was the alias `sonnet`, which CLI 2.1.269 resolved to an older
+and dearer model, as it did `opus` — 2.1.308 resolves `sonnet`, `opus` and
+`haiku` to claude-sonnet-5-5, claude-opus-5-5 and claude-haiku-5-5, measured
+2026-10-22, and the default still names the id) through `modelForTurn` in
 `worker.ts`; every other turn stays on `AGENT_MODEL`. The box clears after
 each message, so the dearer model is never left on by accident. Compose
 passes the variable and `.env.example` documents it. A subagent's model is
