@@ -8,7 +8,7 @@ import { and, eq } from 'drizzle-orm'
 import { noSiteDomain, parseIcpDefinition, type QuoteItem } from '@agency/core'
 import seed from '../seed/icp-security-gap-saas.json' with { type: 'json' }
 import {
-  ORG_PROFILE_DEFAULTS, orgProfileRead, orgProfileSave, quoteCreate, quoteDecide, quoteDraftEmail, quoteItemsOf, quoteNeedsOf, quoteRead,
+  ORG_PROFILE_DEFAULTS, companyPurge, orgProfileRead, orgProfileSave, quoteCreate, quoteDelete, quoteDecide, quoteDraftEmail, quoteItemsOf, quoteNeedsOf, quoteRead,
   quoteSend, quoteUpdate, quotesList, schema, serviceCreate, shareLinkCountView, shareLinkDraftEmail, shareLinkMint,
   shareLinkPreviewOpening, shareLinkResolve, shareLinkRevoke, type AgencyDb,
 } from '../src/index.js'
@@ -126,6 +126,32 @@ describe('quotes, profiles and share links', () => {
       const [other] = await db.insert(schema.companies).values({ orgId, domain: 'other.example', name: 'Other' }).returning({ id: schema.companies.id })
       const stranger = (await db.insert(schema.contacts).values({ orgId, companyId: other!.id, email: 'x@other.example' }).returning({ id: schema.contacts.id }))[0]!.id
       expect(await quoteCreate(db, { orgId, companyId, contactId: stranger, createdBy: userId, actor: userId })).toMatchObject({ ok: false, reason: 'invalid' })
+    })
+
+    it('never raises a number a quote ever had — a deleted draft’s, or a sent one deleted everywhere with its company', async () => {
+      const raise = async (company = companyId) => {
+        const r = await quoteCreate(db, { orgId, companyId: company, createdBy: userId, actor: userId, now: NOW })
+        if (!r.ok) throw new Error(r.message)
+        return r.quote
+      }
+      const sent = await raise()
+      expect(sent.number).toBe('Q-2026-0001')
+      expect(await quoteSend(db, { orgId, quoteId: sent.id, actor: userId, now: NOW })).toMatchObject({ ok: true })
+      // A draft deleted: its number is not given to the next quote (it was, counted from the table alone).
+      const draft = await raise()
+      expect(draft.number).toBe('Q-2026-0002')
+      expect(await quoteDelete(db, { orgId, quoteId: draft.id, actor: userId })).toMatchObject({ ok: true })
+      expect((await raise()).number).toBe('Q-2026-0003')
+      // The whole company deleted everywhere, its sent quote with it: a buyer still holds Q-2026-0001
+      // (review, 2026-10-22: the next quote, for another business, was Q-2026-0001 again).
+      expect(await companyPurge(db, { orgId, companyId, actor: userId, now: NOW })).toMatchObject({ ok: true, quotes: 2 })
+      expect(await db.select().from(schema.quotes).where(eq(schema.quotes.orgId, orgId))).toHaveLength(0)
+      const [other] = await db.insert(schema.companies).values({ orgId, domain: 'other.example', name: 'Other' }).returning({ id: schema.companies.id })
+      const next = await quoteCreate(db, {
+        orgId, companyId: other!.id, items: [{ serviceId: null, name: 'Logo', description: null, quantity: 1, unit: 'one_off', unitPrice: 5_000 }],
+        createdBy: userId, actor: userId, now: NOW,
+      })
+      expect(next.ok && next.quote.number).toBe('Q-2026-0004')
     })
 
     it('is held by the database to a total that adds up', async () => {

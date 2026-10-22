@@ -336,6 +336,28 @@ asked only for drafts a person reads (never when the campaign auto-sends),
 only its BODY is taken, and only words that can be stored. No new model
 call; the tool count is unchanged.
 
+**Then delete everywhere (2026-10-22), on migration 0032** (§2, "Delete
+everywhere"): the operator asked to clear every company "from everywhere …
+one click", and chose what stays. An owner can now PURGE a company — it, its
+people and every row about either, whatever went or came: messages and
+replies, calls, a won deal, sent quotes and proposals, held meetings, tasks,
+notes, scans, research and links — from its page, or from /companies one row
+or every match of a filter at once, after one confirm and nothing typed.
+The suppression list stays and is only ever added to, and the audit log
+stays; every "no" on file (a refusal, an opted-out reply's sender, an
+opted-out call, an unsubscribe, an opt-out or erasure that could not be
+recorded, a shared number's STOP) goes on the suppression list first, source
+`erasure`, and a "no" whose key on the row cannot be read, or that the list
+will not take, refuses the purge with nothing written. A person who never
+said no gets no suppression. Review the same day added one thing that stays
+(0032, `purged_messages`): for each email that already went, its id, its
+Message-ID and the address it went to, for ninety days — so its one-click
+unsubscribe link, and a reply to it asking to stop, still record the
+opt-out after the company is gone; they answered "This link is not valid."
+and dropped the reply. And a quote's number is never raised again (it was,
+after a delete). The careful delete stays beside it, on each company's page
+and in chat; the `agency` server's tools are unchanged.
+
 **For now the agency runs the worker on the operator's own machine**
 (`./tools/run-worker.sh`, DEPLOYING.md "Running the worker on your own
 machine"), which needs no public address, because everything but chat is
@@ -437,11 +459,11 @@ worker upserts a `worker_heartbeats` row (keyed `hostname:pid`) every
 
 **The web half is LIVE on Vercel** at **https://myagencyos.in** (first
 deployed as `agency-os-tau-murex.vercel.app`), against a Neon Postgres (18.6)
-with Resend for magic links, seeded. The code expects migration **0031**
+with Resend for magic links, seeded. The code expects migration **0032**
 (`EXPECTED_MIGRATION`). Production was at 0017 when the 0018 release was
 written, and that release run's Vercel build applied 0018 and then 0019
 before `next build` (`tools/vercel-build-migrate.mjs`, under
-`AGENCY_MIGRATE_ON_BUILD=1`); 0020 to 0031 go the same way, through the
+`AGENCY_MIGRATE_ON_BUILD=1`); 0020 to 0032 go the same way, through the
 Production workflow's `release` action. A migration is always applied BEFORE the code
 that reads it deploys, never after — DEPLOYING.md, "migrate FIRST", and
 GO-LIVE.md Part 2b. That is done from GitHub, with no credential on a
@@ -579,6 +601,12 @@ one.
   contact with a recorded refusal — on a cold channel it would lift the no
   with no record, and `contactsLiftRefusal` is the one audited lift — and an
   owner erases them instead (§2, "Delete, and what it will not delete").
+  A company's delete everywhere (2026-10-22) takes the consent rows too, but
+  only after writing the person's own keys on that channel to the
+  suppression list in the same transaction; it refuses when a key on their
+  row cannot be read or the list will not take one, and a "no" with no key
+  of theirs on file at all has nothing to keep and is counted (§2, "Delete
+  everywhere").
 - **Suppression wins over everything.** `UNIQUE (org_id, kind, value)`, checked
   in the send path — never in the campaign builder. The send path does one
   indexed equality lookup, so `suppressions_value_is_normalised` makes the
@@ -852,7 +880,12 @@ Two more §2.2 links, both added in 0006 and after:
   (2026-10-15) is a person's on the web, a company's an owner's with its
   domain typed back, and chat's four deletes keep their card under
   `deletes_records`; none removes a record anything outside the building
-  depended on (§2, "Delete, and what it will not delete").
+  depended on (§2, "Delete, and what it will not delete"). A delete
+  everywhere (2026-10-22) does — it is the operator's clean-up — and so it is
+  an owner's alone, on the web alone (no chat tool), after one confirm that
+  says what goes and what stays; it keeps every "no" on the suppression list
+  before it deletes anybody, and refuses when it cannot (§2, "Delete
+  everywhere").
 - **A run nobody is watching changes nothing but scan evidence (0020).** The
   morning brief's turn may call only low-tier tools — reads and scans — and
   the gate declines every other call at once, internal writes included, with
@@ -2529,7 +2562,8 @@ recorded — the delete refuses with a sentence naming the act that does
 apply (erase, withdraw, cancel, close the deal as lost, switch off), and
 nothing is written. No migration.
 
-**Never deleted, by anybody:** a message that went or may have gone
+**Never deleted by these ten writers** (an owner's delete everywhere is the
+one way past them, §2, "Delete everywhere"): a message that went or may have gone
 (`sending`, `sent`, `failed`, and the older `delivered`, `bounced` and
 `replied`), an inbound reply, a call, a suppression, a consent refusal, an
 approval, a user, the audit log, and a scan, finding or score on its own. A
@@ -2725,9 +2759,11 @@ writer's sentence, `not_found` 404, and a fault 500 logging its class only
 (`lib/delete-answer.ts`). The buttons: Delete on the /contacts ledger,
 beside Erase…, and on the company page's people; a "Delete company…" panel at the foot
 of the company page, an owner's, saying what goes and what keeps it;
-checkboxes and Delete selected on /contacts and on /companies (an owner's),
-each with an "Added by the assistant" filter (`source = 'agent'`) that the
-companies export honours too; "Delete deal" on a pipeline card that is not
+checkboxes and Delete selected on /contacts, with an "Added by the
+assistant" filter (`source = 'agent'`) — on /companies the same filter
+(which the companies export honours too) sits beside a bulk Delete
+everywhere since 2026-10-22, not a careful Delete selected, and `POST
+/api/companies/delete` remains for API and chat callers; "Delete deal" on a pipeline card that is not
 won; Delete beside Cancel on a meeting with no outcome that did not replace
 a rescheduled one; "Delete draft" on a draft proposal and on a draft quote
 that never went out; and Delete on /campaigns, on /tasks (never
@@ -2809,14 +2845,14 @@ ids being sent. `LIST_WORDS` is keyed by tool and then key
 `delete_companies.companies`), and a list whose items carry any key or type
 the line does not print is printed whole by `wordFor` (`fits`).
 
-**Stated residuals.** The next quote raised in a year may take a deleted
-draft's number, because `nextNumber` counts from the highest one on file.
-That draft was never marked sent and never had a link, but its Print/PDF
-shows the number with no "draft" on it, and a person may have handed that
-to a buyer by hand — then two offers carry one number; the confirm says to
-mark such a quote sent and withdraw it instead. A company's delete takes
-its draft quotes with it, and its row records how many, not their numbers.
-A deleted no-website business is known again only by the same
+**Stated residuals.** A deleted draft quote's number is no longer raised
+again (review, 2026-10-22): `nextNumber` reads every `quote.created` audit
+row as well as the quotes on file, where it counted the table alone and the
+next quote took the number of a draft whose Print/PDF a person may have
+handed a buyer. The confirm still says to mark such a quote sent and
+withdraw it instead, so the record of the offer stays. A company's delete
+takes its draft quotes with it, and its row records how many, not their
+numbers. A deleted no-website business is known again only by the same
 placeholder: add_company with another spelling ("New Delhi" for "Delhi"),
 with an address one time and none the next, or for a business first found
 on Google Maps, makes another placeholder and files it again, and so does
@@ -2862,6 +2898,278 @@ owner; on the web a company's delete is an owner's alone. A worker's claim
 landing between a writer's check and its delete is caught by the read after
 the writes, and is not tested: PGlite has one session. And CI's Postgres 16
 job is what proves the writers there.
+
+### Delete everywhere (2026-10-22)
+
+**The operator's words, asked and answered:** "need to clear up all the
+previous companies, all of them from everywhere, a feature to delete a
+company from dashboard so it gets removed from everywhere. cleaning the data
+should be simple, one click". Asked what stays, they chose: the suppression
+list stays, the audit log stays (append-only by trigger anyway), everything
+else about the company goes — and the first clean-up deletes every company
+in the CRM. The careful delete above refuses most of what they meant (a
+company anything went to is "kept on the record"), so this is a second
+writer beside it, not a change to it. Migration 0032 (`purged_messages`),
+added by review the same day: what an email that went keeps (below).
+
+**`companyPurge`** (`packages/db/src/deletes.ts`, exported from `@agency/db`
+and `@agency/db/queries` beside `companyDelete`): one transaction per
+company. **What goes:** the company, its people, and every row about either
+— every message (outbound of any status and inbound; answers to replies
+first; a message naming only a person or only the company both go), calls
+naming the company, its people or one of those messages, consents, notes
+(the company's and those about its people), tasks (its own and any hanging
+off its messages — LinkedIn steps and "asked to stop" calls included),
+follow-up runs, meetings (held ones too), proposals with their share links
+(before scans: `proposals.scan_id` is RESTRICT), quotes (sent and accepted
+too) with every share link, deals (a won one too), scans with their findings
+and scores, site audits and research; reply suggestions and draft originals
+go with their message (CASCADE). A row of another company that only NAMES
+one of its people (a meeting, a quote) has that person taken off (SET NULL);
+a note about one of its people elsewhere goes (CASCADE). Never touched:
+message templates, users, the audit log, and the suppression list — but to
+add to it. And an email that went keeps what its opt-out needs, for ninety
+days (below).
+
+**The "no" is never lost.** Before anybody is deleted, in the same
+transaction, every key a "no" stands on goes on the suppression list through
+`addSuppression`, source `erasure` — the purge erases the person's record
+and keeps their opt-out, which is that source's meaning, so 0018's
+`suppressions_source_is_known` needs no new value; /suppressions,
+/compliance and /audit word the source "kept when the contact was erased, or
+deleted everywhere with their company". The keys (`purgeKeys`, pure over rows read under the locks):
+a recorded consent refusal → the person's own address on that channel and
+every address a message to them on it went to (a call's number too, on a
+phone channel); an opted-out reply → the address it came FROM, which may be
+a colleague's — the one who asked — never the contact it was filed under and
+never a domain; an opted-out call → the other party's number; a call or
+visit task whose outcome was "asked to stop" → the number THAT outcome
+suppressed (it could not be recorded without its suppression; kept again in
+case a person removed it since), read from the outcome's own audit rows —
+`tasksRecordOutcome` writes `task.outcome_recorded` and the suppression's
+row in one transaction, so the pair shares its `created_at` and actor,
+compared in SQL (`askedToStopNumbers`) — never the company's phone as it
+reads now, which a listing refresh or an edit may have changed to a number
+that never said no (review, 2026-10-22); the company's phone only for an
+outcome no row records; a pause of their own unrecorded opt-out or an
+unfinished erasure, or a `DIGEST_OPT_OUT_FAILURES` row naming them by
+subject or `detail.contactId` → every key of theirs on the channel the row
+names, every channel when it names none; an unsubscribe's pause → their
+email keys; a shared number's STOP that could not be recorded (the hard
+hold's shape, or a row listing them that still governs,
+`sharedNumberHolderRowExists`) → the number on their row and nothing of
+theirs besides. A person who never said no gets NO suppression: a guessed
+address must not be blocked for ever. As an erasure reads them: a value on a
+person's ROW that cannot be read refuses (a person can correct it), and a
+historical one is skipped (nothing can be sent to a string that does not
+parse); a LinkedIn company page is no person's key. A "no" with no key of
+theirs on file at all — a refusal of calls from somebody with only an email
+address, a shared number's holder with no number — has nothing to keep and
+nothing on file to reach them by on that channel: the purge goes on and
+counts it (`noKeyNos`), as an erasure does (review, 2026-10-22: it refused,
+kept the company for good, and named an erasure, which keeps no more of that
+"no" and suppresses keys they never refused). And when the database will
+not write a suppression the whole purge is refused and rolled back, the rows
+it wrote with it.
+
+**What an email that went keeps (0032).** An email already in somebody's
+inbox carries a one-click unsubscribe link that names only its row
+(`${touchId}.${hmac}`) and a Message-ID a "please stop" reply names in its
+References. With the row gone, the click answered "This link is not valid."
+and recorded nothing, and the reply matched nothing and was dropped as a
+stranger's mail — §2.1's one write a stranger must always be able to make,
+switched off in silence (review, 2026-10-22). So before the messages go,
+the purge keeps in `purged_messages` (`keepWhatAnOptOutNeeds`), per outbound
+email that went or may have gone (`sent`, `failed` and the older
+`delivered`, `bounced`, `replied`) with an address that reads: the message's
+id, its Message-ID, the address it went to (normalised as the suppression
+list stores one, by CHECK) and when — nothing that names a company or a
+person here, and nobody suppressed by it. `recordUnsubscribe` reads it when
+the row is gone: the address is suppressed, source `unsubscribe`, audited
+`contact.unsubscribed { deletedEverywhere: true }`, and the click is done;
+`unsubscribeOrgName` names the org for the page. A message whose person
+was ERASED before the purge keeps nothing here — the erasure blanked its
+recipient — and needs nothing: the erasure's own suppression honours it, as
+on the live row (`erasureKeptRecipient`), so the click is done (`erased`,
+`deletedEverywhere`, nothing written) while that suppression is still on the
+list, the org read from the message's `send.sent` row or, for a send that
+may have gone with none, from the `contact.erased` row that names it
+(`orgThatErased`); it was the loud path — a 500, the awaited alarm and an
+`unsubscribe.not_recorded` row /compliance counts for good — over an address
+already on the list (review of the 0032 fix, 2026-10-22). `handleInboundEmail`
+reads a kept message right after the live ones, BEFORE the address: its
+References name the org that sent it, which outranks the From as a live
+message's Message-ID does, so the address rule is then asked in that org
+only — one contact there at the From is filed as any reply is — and never
+in another org, where a From one contact held filed the reply under them,
+paused them, moved their deal and suppressed it there while the org that was
+asked recorded nothing (the same review). With nobody there to file it
+under, a reply whose own words ask to stop (`looksLikeOptOut`, the reader
+`recordInboundReply` suppresses on) puts its From on the list in that org,
+source `reply`, audited `suppression.added`; any other such reply is `none`
+with a why, and nothing is written; a suppression that will not write
+throws, so the provider or the IMAP drain retries. A database a migration
+behind — or one 0032 was reverted on — has no such table, and both reads
+answer "nothing kept" (`isUndefinedTable`, 42P01): a reply goes on to the
+address rule as before 0032, and a click to the `send.sent` row and the loud
+path below, where it was a fault that named no org. Reverting 0032 is
+refused while any record is kept (§4). Kept `PURGED_MESSAGE_KEEP_DAYS` (90)
+from the delete — three times the thirty days an opt-out mechanism must keep
+working after a message goes — then pruned by the daily digest cron
+(`prunePurgedMessages`, one `purged_messages.pruned` row per org). A click
+after that, on a message whose `send.sent` audit row still names it, is the
+loud path (`unsubscribe.not_recorded`, why `message_deleted`: the 500, the
+awaited alarm, and `/audit` saying to find the address by the message's
+Message-ID in the mailbox's sent mail or the provider's log); only a token
+whose message nothing on file names is "not valid". `/compliance` counts
+it with the other opt-out failures. Release: 0032 through the Production
+workflow's `release` (migrate, deploy, `/api/health?strict=1` reporting
+0032), which applies it before the code that writes and reads it deploys;
+a laptop worker restarted on this code before then reads no kept message,
+and fails nothing.
+
+**The refusals, and nothing else:** `not_found` (missing, malformed through
+`uuidOf`, or another org's), `in_flight` (a message about the company or its
+people is `sending` right now — "Try again in a minute") and
+`opt_out_not_recorded` (a "no" it could not keep: a key on a person's row
+that cannot be read, or a suppression the database will not write). A won deal, a sent quote
+or proposal, sent messages, replies, calls and a held meeting all go.
+**Lock order is `companyDelete`'s** — its people in id order, the company,
+its people again, its quotes, proposals, meetings, tasks and deals — then
+every message about it, its calls and its people's consents, each `FOR
+UPDATE` whatever its state and in id order, before any write: the worker's
+claim of an approved message (`approved` → `sending`) waits and then finds
+no row, and a "no" recorded meanwhile (the consent upsert's `DO UPDATE`,
+which takes no lock on the person) is waited for and read. `lock-order.test.ts`
+pins it. **The audit row** is `company.deleted` inside the transaction,
+never caught, with `purged: true`, the domain, name and place id exactly as
+`companyDelete` writes them (a booking page's `.inbound` placeholder kept
+out), counts of what went (`contacts`, `messages`, `replies`, `calls`,
+`consents`, `notes`, `tasks`, `meetings`, `proposals`, `quotes`, `links`,
+`deals`, `scans`, `research`, `siteAudits`), `suppressionsWritten`,
+`suppressionsKept`, `noKeyNos` and `messagesKept` — so `deletedCompanyKeys`
+keeps the night shift and the agent from filing it again, and `/audit` says
+"deleted “X” everywhere — it, its people and every record about them: …
+What stayed: the suppression list, holding N opt-outs of theirs (M added
+now), where K emails that went were sent, so an unsubscribe or a stop from
+them is still recorded, and this log".
+
+**The web, owners only (`users:write`), as the careful company delete is.**
+`DELETE /api/companies/[id]/everywhere` — its own path, never a flag on
+`DELETE /api/companies/[id]`, whose rule is the opposite and which still
+takes the domain typed back: a query string one typo from a purge was not
+wanted — and `POST /api/companies/purge { ids }`, at most fifty
+(`BULK_MAX.companies`), each in its own transaction, one after another,
+answered `{ results: [{ id, ok, code?, message? }] }` through
+`lib/delete-answer.ts` like every delete. The bulk route has `maxDuration =
+300` and starts no company after `PURGE_BUDGET_MS` (200 s): the rest answer
+`not_reached`, untouched, and the page sends them again. No confirm is typed:
+the page asks once. On a company's page, "Delete everywhere" (a danger
+button, `components/company/delete-everywhere.tsx`) opens ONE dialog
+(`components/delete/purge-dialog.tsx`, a native modal `<dialog>`, Cancel
+focused, Escape cancels, never while it runs) saying what goes and what
+stays (`PURGE_WORDS`) — the whole of what stays, since an owner reads it as
+complete (review, 2026-10-22): the suppression list, with every "no" put on
+it first on the channel it was said on (never "so they are never contacted
+again", which a no to texts alone is not); for ninety days, where each email
+that went was sent; what chat threads, approval cards and saved memories
+already say about it; and the audit log — and, by kind (`purgeNote`), what
+files it again: the night shift and the assistant do not, saved searches
+skip it from now on, and a person can add one with a website again on
+/companies, never one with no website, which is known again only by its
+Google listing or the same name and address (the confirm said "a person can
+add it again on /companies" of every company). On success the pop-up
+"Deleted everywhere." and /companies. The careful "Delete company…" stays beside it, reworded "Or
+delete it only if nothing ever went to it or came from it…". On /companies
+(`components/delete/purge-bulk.tsx`): a per-row "Delete everywhere", the
+header checkbox and "Select all N matching" — every company the current
+filter matches, which is every row, because /companies is not paged, so no
+ids are fetched — and "Delete everywhere" for the choice, with one confirm
+showing the count. The page sends fifty at a time, one request after another
+(`purgeInBatches` in `lib/delete-view.ts`: a `not_reached` row is sent
+again, and twice in a row with nothing reached stops it), with a line
+"Deleted 120 of 340…". A request that fails whole stops the run, and
+nothing is guessed about its rows (review, 2026-10-22: the route commits
+each company as it goes, and every row of a request that dropped was
+answered "nothing was deleted" and counted kept, under a success pop-up):
+refused before it did anything — a 4xx — its rows carry the refusal; any
+other failure — a 5xx, a platform timeout, a dropped connection — makes
+them `unknown` ("it may or may not have been deleted. Refresh the list to
+see"); and every row never sent is `not_sent`. The summary
+(`purgeSummary`) counts deleted, already gone (`not_found`), not known and
+not deleted apart; the list under it groups them under "Not deleted" with
+the writer's sentence, "Not known" and "Already gone" (`purgeGroups`); and
+the pop-up is a success only when every row went or was already gone
+(`purgeTone`), an error when none did. A row that went, or was found
+already gone, is marked "Deleted" where it stands and offered nothing
+again — not its checkbox, its button or "Select all" (`purgeSettledIds`;
+the list is the server's render, and a second run sent them again and
+called them kept). **The careful "Delete selected" is no longer offered
+on /companies** (`components/delete/bulk.tsx` still serves /contacts, and
+`POST /api/companies/delete` and chat's `delete_companies` are unchanged):
+two bulk deletes with opposite rules side by side invite the wrong one, and
+the operator asked for one click. A member who is not an owner sees none of
+it. Chat has no purge tool.
+
+`packages/db/test/company-purge.test.ts` builds a company with every kind of
+row and asserts that afterwards no row in any table with a `company_id` or
+`contact_id` column — found from `information_schema`, never listed by hand
+— names it or its people, that exactly the expected suppressions exist and
+none for a contact who never said no, that another company and another org
+are untouched, and the audit row; and drives each refusal (a message being
+sent, a row key that cannot be read, a suppression the engine refuses
+mid-way) with nothing written, an id in capitals and another org's id; a
+"no" with no key and a holder with no number go on, counted; and an "asked
+to stop" outcome recorded through `tasksRecordOutcome` keeps its own number
+after the company's phone changed. `purged-messages.test.ts` holds what an
+email that went keeps, the click and the reply after the purge, the prune
+and the loud path after it, a message erased before the purge, a reply from
+an address another org holds, and a database with no such table;
+`quotes.test.ts` that no number is raised twice.
+`apps/web/test/delete-routes.test.ts` runs the routes' own calls and pins
+both routes and the owner-only offer; `delete-view.test.ts` the words, the
+note by kind, the batching and how a failed request reads;
+`audit-copy.test.ts` the sentences.
+
+**Stated residuals.** What a deleted record said survives where it was
+written: chat transcripts, approval payloads, the assistant's saved
+memories and audit detail — an alarm row in `DIGEST_OPT_OUT_FAILURES` is
+still counted on /compliance, as the history it always was, with its company
+now unknown. A link already sent — an audit
+page, a preview, a quote or a proposal — answers 404 from then on, and no
+`share_link.revoked` row is written for it. The financial record of a won
+deal and an accepted quote is gone with it (the audit log keeps that it
+went, by count, not what it said); its number is never raised again
+(`nextNumber` reads every `quote.created` row — review, 2026-10-22: a purge
+of every company had the next quote start again at Q-YYYY-0001, numbers
+buyers held on GST documents). What an email that went keeps stays ninety
+days, holding an address of somebody who may never have said no — the
+narrowest record that keeps their unsubscribe working; an erasure of a
+person re-added later does not scrub it, nor does their downloadable record
+list it; after the prune a click is the loud path, and a "stop" reply is
+dropped as a stranger's mail, as before 0032. The night shift's saved
+searches skip every business a purge removed, by its place id, domain or
+placeholder, so a clean-up of every company leaves those searches finding
+only businesses new to the CRM — the rule both deletes share, which the
+confirm now says; letting a purged business be found again is the
+operator's call. An "asked to stop" outcome no audit row records (written
+by hand) keeps the company's phone as it reads, the only number it could
+have been. A "no" counted with no key is kept nowhere: should that person be
+added again later with an address on the channel they refused, on a cold
+channel (email) they could be written to — as after an erasure, which keys
+no more of it; on a phone channel no consent row is already a no. A colleague's stop whose reply
+never committed left its sender's address only in the mail itself — the
+purge cannot key it, as nothing in the database could before. A reply, a
+booking or a text arriving for one of its people while the purge runs waits
+on the person's lock and then finds nobody, as after any delete. The same
+lock cycles as `companyDelete`'s are left (an INSERT into meetings, notes or
+quotes checks the company's key first; `approveDraft` locks a draft before
+its recipient): Postgres aborts one side with 40P01 and nothing is
+half-written. A company with many people costs one more round trip per
+person with a phone (the shared-number question). A message a dead worker
+left `sending` keeps its company `in_flight` until the stuck-send recovery
+(the worker's boot, or /tasks for a LinkedIn step past 30 minutes) marks it
+failed. And the careful delete stays for anyone who wants it.
 
 ### At a glance: the company page in a dozen lines (2026-10-16)
 
@@ -4974,7 +5282,9 @@ place let answering that reply resume a person whose opt-out was never
 recorded. One kind of NULL recipient is not loud: an erased message whose
 `contact.erased` row names it in `suppressedRecipients`, where that
 suppression row still exists, answers done (200, `erased: true`, no alarm),
-because the erasure provably put its recipient on the list first. Any other
+because the erasure provably put its recipient on the list first — and so
+does such a message once "Delete everywhere" has removed its row (§2,
+"Delete everywhere"). Any other
 NULL recipient, including a kept row an owner has since removed, is still
 loud. A repeat click is idempotent. A GET only redirects to the page, because
 link scanners prefetch. A token in the right shape whose MAC does not verify
@@ -5064,7 +5374,9 @@ erased. An opted-out reply keeps its From and an opted-out call its numbers,
 with their words scrubbed, because the compliance page re-derives every
 opt-out's key from them. **Not scrubbed, and the page says so:** chat
 transcripts, the assistant's saved memories (0030: a teammate's own words,
-which may name them, and theirs to delete), audit detail, free text about the company that names them, and a
+which may name them, and theirs to delete), audit detail, free text about the company that names them,
+what a delete everywhere kept of an email to them (0032: the address and the message's id, for ninety days
+from that delete, so its unsubscribe still records — the record's `notIncluded` says so), and a
 recording held at Twilio — the result returns the call SIDs for a person to
 delete by hand. Audit detail is ids and counts by design, with two kept
 exceptions the record and the erase dialog both name: a reason a teammate
@@ -6887,7 +7199,7 @@ npm run build            # packages, then the Next app
 # database (needs DATABASE_URL)
 npm run db:migrate            # apply pending
 npm run db:migrate -- status  # what is applied
-npm run db:migrate -- down 1  # revert one (a down that reaches 0018 is refused while any user has revoked access — see §4)
+npm run db:migrate -- down 1  # revert one (refused at 0018 while any user has revoked access, and at 0032 while a purged email's record is kept — see §4)
 npm run db:migrate -- reset   # all the way down, then up (refuses in production)
 npm run db:seed               # org + owner + ICP + 16 seed companies; idempotent
 
@@ -7586,6 +7898,21 @@ anything is reverted. A `down` that reaches 0018 while any user has
 `--restores-revoked-access` is passed, and then the CLI says so. A revert
 that goes on to 0001 is exempt — it drops `users` itself — so `down all` and
 `reset` are not refused.
+
+**Reverting 0032 is refused while "Delete everywhere" keeps a record**
+(review of the 0032 fix, 2026-10-22). 0032's down drops `purged_messages`,
+and with it what each email a purge removed needed for its opt-out: code
+from before 0032 answers an unsubscribe click on one "This link is not
+valid." and drops a reply asking to stop, with no suppression, audit row or
+alarm, and applying 0032 again cannot rebuild the records. A second
+`DOWN_GUARDS` entry refuses a `down` that reaches 0032 while the table holds
+any row, naming the count, unless `--forgets-purged-messages` is passed
+(`MIGRATE_DOWN_FLAGS` lists both options for the CLI, which says so after the
+revert); the daily prune empties the table ninety days after the last purge.
+A revert that goes on to 0001 is exempt, as 0018's is. 0032 had shipped to no
+database when its down's comment was corrected — it had said a click then
+took the loud path, which neither the code before 0032 nor 0032's own did.
+`packages/db/test/down-guard.test.ts`.
 
 **Migration 0019 adds and constrains; its down loses data, stated.**
 Everything new is text + CHECK and nothing is newer than Postgres 15.

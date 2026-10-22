@@ -69,6 +69,8 @@ describe('every page and route that exports dynamic runs on the Node runtime, sa
       'api/inbound/dovesoft/dlr/route.ts', 'api/inbound/dovesoft/sms/route.ts',
       // Delete (2026-10-15): the two bulk routes and the ICP profile's.
       'api/companies/delete/route.ts', 'api/contacts/delete/route.ts', 'api/settings/icp/[id]/route.ts',
+      // Delete everywhere (2026-10-22): one company's, and the bulk one.
+      'api/companies/[id]/everywhere/route.ts', 'api/companies/purge/route.ts',
     ]) {
       expect(DYNAMIC).toContain(p)
     }
@@ -165,6 +167,7 @@ describe('the new routes check an id’s full shape, so a malformed one is a 404
     // Delete (2026-10-15): every route a record is deleted through.
     'api/contacts/[id]/route.ts',
     'api/companies/[id]/route.ts',
+    'api/companies/[id]/everywhere/route.ts',
     'api/deals/[id]/route.ts',
     'api/proposals/[id]/route.ts',
     'api/quotes/[id]/route.ts',

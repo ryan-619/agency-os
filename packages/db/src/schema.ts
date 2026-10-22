@@ -1220,6 +1220,29 @@ export const draftOriginals = pgTable(
 )
 
 /**
+ * What "Delete everywhere" keeps of an email that went (0032), so that its
+ * opt-out can still be recorded: the deleted message's id (what its
+ * unsubscribe token names), its Message-ID (what a reply's References name),
+ * the address it went to, and when. Nothing that names a company or a person
+ * here. Kept `PURGED_MESSAGE_KEEP_DAYS` from the delete, then pruned.
+ */
+export const purgedMessages = pgTable(
+  'purged_messages',
+  {
+    id: id(),
+    orgId: uuid('org_id').notNull().references(() => orgs.id, { onDelete: 'cascade' }),
+    /** The deleted touch's id — no foreign key: the row it named is gone. */
+    touchId: uuid('touch_id').notNull(),
+    providerId: text('provider_id'),
+    /** Normalised as the suppression list stores an email, by CHECK. */
+    recipient: text('recipient').notNull(),
+    sentAt: timestamp('sent_at', { withTimezone: true }),
+    ...timestamps,
+  },
+  (t) => [uniqueIndex('purged_messages_one_per_message').on(t.touchId)],
+)
+
+/**
  * Research about a company, with its source (0028): a claim and the page it
  * came from, recorded by a person or the agent. Never evidence: nothing here
  * is observed by the scanner or quoted in anything outbound.

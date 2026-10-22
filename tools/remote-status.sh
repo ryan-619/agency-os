@@ -183,6 +183,11 @@ const { Client } = require("pg");
   console.log("  0031 table: draft_originals" +
     (t31.rows[0].present ? " <- 0031 is applied" : " MISSING   <- 0031 is NOT applied, do not deploy"));
 
+  // 0032: what Delete everywhere keeps of an email that went. The unsubscribe link and the reply readers need it.
+  const t32 = await c.query("select to_regclass($1) is not null as present", ["purged_messages"]);
+  console.log("  0032 table: purged_messages" +
+    (t32.rows[0].present ? " <- 0032 is applied" : " MISSING   <- 0032 is NOT applied, do not deploy"));
+
   // A count and an age, like the users count below: never a row. /api/health
   // already publishes the same age as worker.ageSeconds.
   if (t18.rows.find(r => r.t === "worker_heartbeats" && r.present)) {

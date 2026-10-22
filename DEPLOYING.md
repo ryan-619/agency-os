@@ -1203,7 +1203,14 @@ delivery report. An SMS that could still go out is settled `refused`
 (`no_template`) — or `failed`, if it was caught mid-send — with an `error`
 saying why, since nothing before 0019 can send it. Re-applying 0019 is safe:
 its CHECK binds only messages that can still go out, so every earlier SMS
-stays updatable and its recipient erasable. Roll back the CODE first, then
+stays updatable and its recipient erasable. A `down` that reaches 0032 is
+refused the same way while `purged_messages` holds any row — what "Delete
+everywhere" kept of each email it removed, so that email's unsubscribe link
+and a reply asking to stop still record the opt-out; reverted, code from
+before 0032 answers the click "This link is not valid." and drops the
+reply, recording nothing, and re-applying 0032 does not bring the records
+back. Wait for the daily prune (ninety days after the last delete
+everywhere), or pass `--forgets-purged-messages`. Roll back the CODE first, then
 the schema — the reverse of the deploy order.
 
 **Existing agents do not pick up the new tool grants.** The seed inserts

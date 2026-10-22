@@ -1178,3 +1178,21 @@ h1 .action:hover, .button-like:hover { box-shadow: var(--shadow-sm); }
 }
 @media (hover: none), (max-width: 760px) { .search-kbd { display: none; } }
 .search-box:has(.search-kbd) input[type=search] { padding-right: 54px; }
+
+/* --- Delete everywhere (2026-10-22): its one confirm, and the danger button that opens it --- */
+button.danger {
+  width: auto; margin-top: 0; padding: 7px 13px; font-size: 13px;
+  background: var(--warn); color: var(--panel); border: 1px solid var(--warn);
+}
+.linkish.danger-link { color: var(--warn); }
+.confirm-dialog {
+  width: min(540px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto;
+  padding: 20px 22px; border: 1px solid var(--line-strong); border-radius: var(--radius);
+  background: var(--panel); color: var(--ink); box-shadow: var(--shadow-lg);
+}
+.confirm-dialog::backdrop { background: color-mix(in srgb, #000 45%, transparent); }
+.confirm-dialog h2 { margin: 0 0 10px; font-size: 18px; color: var(--warn); }
+.confirm-dialog ul { margin: 2px 0 10px; padding-left: 18px; font-size: 13px; }
+.confirm-dialog .row-actions { justify-content: flex-end; margin-top: 14px; gap: 8px; }
+.confirm-dialog .row-actions button { width: auto; margin-top: 0; padding: 8px 14px; font-size: 13.5px; }
+.confirm-dialog .row-actions .secondary { background: var(--panel); color: var(--ink); border: 1px solid var(--line-strong); }

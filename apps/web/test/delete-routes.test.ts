@@ -29,11 +29,11 @@ import { drizzle } from 'drizzle-orm/pglite'
 import { and, eq } from 'drizzle-orm'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { noSiteDomain } from '@agency/core'
-import { companyDelete, contactDelete, dealDelete, schema, type AgencyDb } from '@agency/db/queries'
+import { companyDelete, companyPurge, contactDelete, dealDelete, schema, type AgencyDb } from '@agency/db/queries'
 import { migratedDb, type TestDb } from '../../../packages/db/test/helpers.js'
 import {
-  DELETE_MAX_REQUEST_BYTES, bulkDeleteAnswer, companyDeleteAnswer, deleteAnswer, deleteFaultSentence, parseBulkDelete,
-  readDeleteBody, type DeleteLog,
+  DELETE_MAX_REQUEST_BYTES, NOT_REACHED_SENTENCE, bulkDeleteAnswer, companyDeleteAnswer, deleteAnswer, deleteFaultSentence,
+  parseBulkDelete, readDeleteBody, type DeleteLog,
 } from '../src/lib/delete-answer'
 
 const read = (path: string): string => readFileSync(fileURLToPath(new URL(path, import.meta.url)), 'utf8')
@@ -284,6 +284,63 @@ describe('the delete routes’ own calls', () => {
       expect(await exists(schema.companies, fine)).toBe(false)
     })
 
+    /**
+     * Delete everywhere (2026-10-22): the route's own calls. What the careful
+     * delete keeps — a company something went to — goes, with what it took
+     * counted on the wire; a "no" there is on the suppression list after.
+     */
+    it('deletes everywhere a company something went to, answering what went, and keeps the “no”', async () => {
+      const said = await contact({ firstName: 'Said', email: 'said@carbonmaps.io' })
+      await sentTo(said)
+      await db.insert(schema.consents).values({ orgId, contactId: said, channel: 'email', granted: false, source: 'said no' })
+      const careful = await deleteAnswer('company', () => companyDelete(db, { orgId, companyId, actor: ownerId }), log)
+      expect(careful.status).toBe(409)
+      const a = await deleteAnswer('company', () => companyPurge(db, { orgId, companyId, actor: ownerId }), log)
+      expect(a.status).toBe(200)
+      expect(a.body).toMatchObject({ deleted: true, contacts: 1, messages: 1, consents: 1, suppressionsWritten: 1, suppressionsKept: 1 })
+      expect(await exists(schema.companies, companyId)).toBe(false)
+      const kept = await db.select().from(schema.suppressions).where(eq(schema.suppressions.orgId, orgId))
+      expect(kept.map((k) => [k.kind, k.value, k.source])).toEqual([['email', 'said@carbonmaps.io', 'erasure']])
+      expect((await audits('company.deleted'))[0]!.detail).toMatchObject({ purged: true, domain: 'carbonmaps.io' })
+      expect(lines).toEqual([])
+    })
+
+    it('answers a purge refused for a message being sent 409, and another org’s company 404, writing nothing', async () => {
+      await db.insert(schema.touches).values({ orgId, companyId, channel: 'email', direction: 'out', status: 'sending' })
+      const busy = await deleteAnswer('company', () => companyPurge(db, { orgId, companyId, actor: ownerId }), log)
+      expect(busy).toMatchObject({ status: 409, body: { error: 'in_flight' } })
+      const theirs = (await db.insert(schema.companies).values({ orgId: otherOrgId, domain: 'theirs.io' }).returning())[0]!.id
+      const gone = await deleteAnswer('company', () => companyPurge(db, { orgId, companyId: theirs, actor: ownerId }), log)
+      expect(gone).toMatchObject({ status: 404, body: { error: 'not_found' } })
+      expect(await exists(schema.companies, companyId)).toBe(true)
+      expect(await exists(schema.companies, theirs)).toBe(true)
+      expect(await audits('company.deleted')).toHaveLength(0)
+    })
+
+    it('purges a list one by one, and answers the rows past its time not_reached, untouched', async () => {
+      const second = (await db.insert(schema.companies).values({ orgId, domain: 'second.io' }).returning())[0]!.id
+      const third = (await db.insert(schema.companies).values({ orgId, domain: 'third.io' }).returning())[0]!.id
+      let started = 0
+      const a = await bulkDeleteAnswer(
+        'company',
+        [companyId, second, third],
+        (id) => {
+          started += 1
+          return companyPurge(db, { orgId, companyId: id, actor: ownerId })
+        },
+        log,
+        { outOfTime: () => started >= 2 },
+      )
+      expect(a.body.results).toEqual([
+        { id: companyId, ok: true },
+        { id: second, ok: true },
+        { id: third, ok: false, code: 'not_reached', message: NOT_REACHED_SENTENCE },
+      ])
+      expect(await exists(schema.companies, companyId)).toBe(false)
+      expect(await exists(schema.companies, second)).toBe(false)
+      expect(await exists(schema.companies, third)).toBe(true)
+    })
+
     it('answers a fault on one row as that row’s, asks the rest, and logs once by class', async () => {
       const first = await contact({ firstName: 'One', email: 'one@carbonmaps.io' })
       const third = await contact({ firstName: 'Three', email: 'three@carbonmaps.io' })
@@ -400,6 +457,49 @@ describe('each delete route asks its capability, checks the id, and goes through
     before(body, 'UUID.test(id)', 'companyDeleteAnswer(')
     expect(body).toContain('confirm: read.body.confirm')
     expect(body).toContain('companyId: id.toLowerCase()')
+  })
+
+  it('deletes a company everywhere an owner’s, through its own path, with nothing typed back', () => {
+    const body = handler('api/companies/[id]/everywhere/route.ts', 'DELETE')
+    before(body, "'users:write'", 'UUID.test(id)')
+    before(body, 'UUID.test(id)', 'companyPurge(')
+    expect(body).toContain("deleteAnswer(\n    'company'")
+    expect(body).toContain('companyPurge(db, { orgId: user.orgId, companyId: id.toLowerCase(), actor: user.id })')
+    expect(body).not.toContain('confirm')
+    expect(body).toMatch(/NextResponse\.json\(a\.body, \{ status: a\.status \}\)/)
+    // The careful route is untouched: still companyDelete, still the domain typed back — never a flag turning it into a purge.
+    const careful = handler('api/companies/[id]/route.ts', 'DELETE')
+    expect(careful).not.toContain('companyPurge')
+    expect(careful).not.toContain('everywhere')
+  })
+
+  it('deletes companies everywhere in bulk an owner’s, fifty at most, each through the purge, inside a time budget', () => {
+    const route = code(read('../src/app/api/companies/purge/route.ts'))
+    const body = handler('api/companies/purge/route.ts', 'POST')
+    before(body, "'users:write'", 'parseBulkDelete(')
+    expect(body).toContain('max: BULK_MAX.companies')
+    expect(body).toContain('confirmCount: false')
+    expect(body).toContain('companyPurge(db, { orgId: user.orgId, companyId, actor: user.id })')
+    expect(body).toContain('outOfTime: () => Date.now() - started > PURGE_BUDGET_MS')
+    expect(route).toMatch(/^export const maxDuration = 300$/m)
+    const budget = /^const PURGE_BUDGET_MS = ([\d_]+)$/m.exec(route)
+    expect(budget).not.toBeNull()
+    expect(Number(budget![1]!.replace(/_/g, ''))).toBeLessThan(300_000 - 60_000)
+  })
+
+  it('offers Delete everywhere to owners only, on /companies and on a company’s page', () => {
+    const list = code(read('../src/app/companies/page.tsx'))
+    expect(list).toContain("const canDelete = can(principal, 'users:write')")
+    expect(list).toMatch(/<PurgeSelection\s+enabled=\{canDelete\}/)
+    expect(list).toContain('{canDelete ? <td style={{ whiteSpace: \'nowrap\' }}><PurgeRowButton')
+    const page = code(read('../src/app/companies/[domain]/page.tsx'))
+    const gate = page.indexOf("can(principal, 'users:write') ?")
+    expect(gate).toBeGreaterThan(-1)
+    expect(page.indexOf('<DeleteEverywhere')).toBeGreaterThan(gate)
+    expect(page.match(/<DeleteEverywhere/g)).toHaveLength(1)
+    // The client components call the purge routes and nothing else.
+    expect(read('../src/components/company/delete-everywhere.tsx')).toContain('`/api/companies/${companyId}/everywhere`')
+    expect(read('../src/components/delete/purge-bulk.tsx')).toContain("sendDelete('/api/companies/purge'")
   })
 
   it('keeps the companies’ bulk delete an owner’s, with the count typed back', () => {

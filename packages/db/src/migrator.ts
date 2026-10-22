@@ -247,6 +247,12 @@ export async function migrateUp(
 /** What the CLI calls `MigrateDownOptions.restoresRevokedAccess`; the refusal names it. */
 export const RESTORES_REVOKED_ACCESS_FLAG = '--restores-revoked-access'
 
+/** What the CLI calls `MigrateDownOptions.forgetsPurgedMessages`; the refusal names it. */
+export const FORGETS_PURGED_MESSAGES_FLAG = '--forgets-purged-messages'
+
+/** Every option `down` and `reset` take, for the CLI's argument check. */
+export const MIGRATE_DOWN_FLAGS: readonly string[] = [RESTORES_REVOKED_ACCESS_FLAG, FORGETS_PURGED_MESSAGES_FLAG]
+
 export interface MigrateDownOptions {
   /**
    * Revert 0018 although some users have revoked access. Its down drops
@@ -255,6 +261,14 @@ export interface MigrateDownOptions {
    * caller says so in so many words.
    */
   readonly restoresRevokedAccess?: boolean
+  /**
+   * Revert 0032 although "Delete everywhere" keeps a record of some emails
+   * that went. Its down drops `purged_messages`, and then an unsubscribe
+   * click on, or a reply asking to stop to, each of those emails is recorded
+   * nowhere — and applying 0032 again does not bring the records back. Off
+   * unless a caller says so in so many words.
+   */
+  readonly forgetsPurgedMessages?: boolean
 }
 
 /**
@@ -288,6 +302,27 @@ const DOWN_GUARDS: readonly {
         `could request a sign-in link and sign in again. Older code keeps out only an address with no users row, so ` +
         `remove or re-address ${n === 1 ? 'that row' : 'those rows'} first, or pass ${RESTORES_REVOKED_ACCESS_FLAG} ` +
         `to revert anyway. Nothing was reverted.`
+      )
+    },
+  },
+  {
+    version: '0032',
+    allowedBy: 'forgetsPurgedMessages',
+    check: async (driver, m, reverting) => {
+      // A revert that goes on to 0001 drops the suppression list and every
+      // org with it: there is nobody left to record an opt-out for.
+      if (reverting.some((r) => r.version === '0001')) return null
+      const [row] = await driver.select<{ n: number }>('SELECT count(*)::int AS n FROM purged_messages')
+      const n = row?.n ?? 0
+      if (n === 0) return null
+      return (
+        `Reverting ${m.version}_${m.name} drops purged_messages, which keeps ${n} ${n === 1 ? 'email' : 'emails'} ` +
+        `"Delete everywhere" removed after ${n === 1 ? 'it' : 'they'} went. Without ${n === 1 ? 'that record' : 'those records'}, ` +
+        `an unsubscribe click on ${n === 1 ? 'it' : 'one of them'}, or a reply asking to stop, is recorded nowhere — ` +
+        `code from before ${m.version} answers the click "This link is not valid." and drops the reply, with no ` +
+        `suppression, audit row or alarm — and applying ${m.version} again does not bring ${n === 1 ? 'it' : 'them'} back. ` +
+        `Wait for the daily prune to remove ${n === 1 ? 'it' : 'them'} (ninety days after each delete everywhere), or pass ` +
+        `${FORGETS_PURGED_MESSAGES_FLAG} to revert anyway. Nothing was reverted.`
       )
     },
   },

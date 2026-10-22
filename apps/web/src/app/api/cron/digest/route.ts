@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { staleAfterDaysOf } from '@agency/core'
 import {
-  DIGEST_MAX_PAUSE_NOTICES, DIGEST_WINDOW_HOURS, activeIcpProfile, advanceSequences, appendAudit, certificateAlerts, digestCampaignPauses, pruneListingCoordinates, digestCounts,
+  DIGEST_MAX_PAUSE_NOTICES, DIGEST_WINDOW_HOURS, activeIcpProfile, advanceSequences, appendAudit, certificateAlerts, digestCampaignPauses, pruneListingCoordinates, prunePurgedMessages, digestCounts,
   digestFacts, digestOnce, digestRecord, heartbeatReport, heartbeatReportedStatus, heartbeatSilentAfter, listOrgIds,
   readLatestHeartbeat, type AgencyDb, type DigestNotPosted, type DigestRecord,
 } from '@agency/db/queries'
@@ -232,6 +232,17 @@ export async function GET(request: Request): Promise<NextResponse> {
     }
   }
 
+  // What Delete everywhere kept of an email that went (0032) is kept ninety days from the delete, then pruned.
+  let purgedMessages: { pruned: number; orgs: number } | { failed: string } | 'not_run' = 'not_run'
+  if (Date.now() - started < maxDuration * 1000 - ORG_BUDGET_MS) {
+    try {
+      purgedMessages = await prunePurgedMessages(db, { now: new Date() })
+    } catch (err) {
+      purgedMessages = { failed: errorName(err) }
+      log.warn('cron digest could not prune what deleted companies kept of their sent mail', { route: 'cron.digest', error: errorName(err) })
+    }
+  }
+
   const failed = orgs.some((o) => 'failed' in o || 'notRun' in o)
   const outcome = failed ? 'failed' : !slack ? 'no_slack' : orgs.some((o) => 'why' in o) ? 'slack_failed' : 'ok'
   if (outcome === 'ok' || outcome === 'no_slack') log.info('cron digest finished', { route: 'cron.digest', outcome })
@@ -240,8 +251,8 @@ export async function GET(request: Request): Promise<NextResponse> {
 
   return NextResponse.json(
     slack
-      ? { posted: orgs.some((o) => 'posted' in o && o.posted), orgs, sequences, certificates, coordinates }
-      : { posted: false, why: 'no_slack', orgs, sequences, certificates, coordinates },
+      ? { posted: orgs.some((o) => 'posted' in o && o.posted), orgs, sequences, certificates, coordinates, purgedMessages }
+      : { posted: false, why: 'no_slack', orgs, sequences, certificates, coordinates, purgedMessages },
     { status: failed ? 500 : 200 },
   )
 }

@@ -88,7 +88,8 @@ export function deleteFailureFrom(status: number, body: unknown, kind?: DeleteKi
 
 export type DeleteSent =
   | { readonly ok: true; readonly body: Record<string, unknown> }
-  | { readonly ok: false; readonly failure: DeleteFailure }
+  /** `status`: the HTTP status the route answered, absent when nothing answered (a dropped connection). */
+  | { readonly ok: false; readonly failure: DeleteFailure; readonly status?: number }
 
 /**
  * Ask a route to delete, and read its answer. `DELETE` with no body unless
@@ -106,7 +107,7 @@ export async function sendDelete(
         : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(opts.body) }),
     })
     const body: unknown = await res.json().catch(() => null)
-    if (!res.ok) return { ok: false, failure: deleteFailureFrom(res.status, body, opts.kind) }
+    if (!res.ok) return { ok: false, failure: deleteFailureFrom(res.status, body, opts.kind), status: res.status }
     return { ok: true, body: body !== null && typeof body === 'object' ? (body as Record<string, unknown>) : {} }
   } catch {
     return {
@@ -185,8 +186,9 @@ export const CONFIRM_WORDS = {
     'Nobody is told: an invitation sent from a calendar is cancelled there.',
   proposal: 'Delete this draft proposal? It goes for good. A proposal that was sent is withdrawn instead, and stays.',
   quote:
-    'Delete this draft quote? It goes for good, and the next quote raised this year may take its number — so if ' +
-    'its Print/PDF went to a buyer, mark it sent and withdraw it instead. A sent quote is withdrawn instead, and stays.',
+    'Delete this draft quote? It goes for good; its number is never given to another quote. If its Print/PDF went ' +
+    'to a buyer, mark it sent and withdraw it instead, so the record of the offer stays. A sent quote is withdrawn ' +
+    'instead, and stays.',
   task: 'Delete this task? It goes for good. A task that was carried out is ticked Done instead, which keeps it.',
   campaign: (name: string): string =>
     `Delete the campaign “${name}”? Its steps and the drafts waiting under it go with it. A campaign that sent ` +
@@ -317,4 +319,246 @@ export function bulkKeptGroups(
     groups.set(message, list)
   }
   return [...groups].map(([message, labels]) => ({ message, labels }))
+}
+
+// ---------------------------------------------------------------------------
+// Delete everywhere (2026-10-22)
+// ---------------------------------------------------------------------------
+
+/**
+ * How long "Delete everywhere" keeps what an opt-out from an email that
+ * already went needs (0032) — `PURGED_MESSAGE_KEEP_DAYS` in packages/db,
+ * restated so this file imports nothing; `delete-view.test.ts` holds them equal.
+ */
+export const PURGE_KEEPS_SENT_DAYS = 90
+
+/**
+ * What the one confirm says before a company is deleted everywhere
+ * (`companyPurge`), and what the pop-up says after. Every line names a KIND
+ * of record, never one — the dialog shows the company's own name in its
+ * title only, on a page that already shows it, and the pop-up none.
+ *
+ * "What stays" is the whole list (review, 2026-10-22): an owner who asked
+ * for a company "removed from everywhere" reads it as complete, so it names
+ * what keeps the company's words where they were written — chat threads,
+ * approval cards, saved memories — and what an email that already went
+ * keeps so its opt-out can still be recorded. And a "no" is kept on the
+ * channel it was said on, which is what the suppression list holds — never
+ * "never contacted again", which a no to texts alone is not.
+ */
+export const PURGE_WORDS = {
+  /** The pop-up once it went: the kind, never the company. */
+  done: 'Deleted everywhere.',
+  goes: [
+    'its people, and every message to or from them — replies, texts and LinkedIn steps included',
+    'its calls, deals (a won one too), quotes, proposals and meetings',
+    'its tasks, notes, scans, research and site audits',
+    'every link made for it — an audit page, a preview or a quote already sent stops opening',
+  ],
+  keeps: [
+    'the suppression list — every “no” on file there (a refusal, a stop, an unsubscribe) is put on it first, on the ' +
+      'channel it was said on, so it still holds once they are gone',
+    `for ${PURGE_KEEPS_SENT_DAYS} days, the address each email that already went was sent to, and its message id — ` +
+      'so an unsubscribe from it, or a reply asking to stop, is still recorded; nothing else of the message stays',
+    'what chat threads, approval cards and the assistant’s saved memories already say about it — those keep their words',
+    'the audit log, which records that it was deleted and how much went',
+  ],
+} as const
+
+/**
+ * The confirm's last line: what files the company again, by kind (review,
+ * 2026-10-22). A business with no website is known again only by the
+ * placeholder it was filed under — its Google listing, or the same name and
+ * address — and /companies adds a domain, so it cannot be added there.
+ */
+export function purgeNote(of: 'website' | 'no_website' | 'several'): string {
+  if (of === 'no_website') {
+    return (
+      'It cannot be undone. The night shift and the assistant do not file it again by its Google listing, or by ' +
+      'the same name and address — under another spelling they may. A business with no website cannot be added ' +
+      'again on /companies.'
+    )
+  }
+  if (of === 'several') {
+    return (
+      'It cannot be undone. The night shift and the assistant do not file them again — saved searches skip them from ' +
+      'now on, and a business with no website is known only by its Google listing, or the same name and address. A ' +
+      'person can add a company with a website again on /companies; one with no website cannot be added there.'
+    )
+  }
+  return (
+    'It cannot be undone. The night shift and the assistant do not file it again — saved searches skip it from now ' +
+    'on — but a person can add it again on /companies.'
+  )
+}
+
+/** The dialog's title: one company by name, or a count. */
+export function purgeTitle(count: number, name?: string | null): string {
+  if (count === 1) return `Delete ${name && name.trim() ? name.replace(/\s+/g, ' ').trim() : 'this company'} everywhere?`
+  return `Delete ${count} companies everywhere?`
+}
+
+/** How many companies one request takes — the route's own limit (`BULK_MAX.companies`). */
+export const PURGE_BATCH = BULK_MAX.companies
+
+/** The line under the bar while it runs: how many went so far, of how many asked. Counts only. */
+export function purgeProgress(done: number, total: number): string {
+  return done >= total ? `Deleted ${total} of ${total}.` : `Deleted ${done} of ${total}…`
+}
+
+/** What a row the route did not reach in its time says; the client sends it again. */
+export const NOT_REACHED_CODE = 'not_reached'
+
+/** A row whose request did not complete: it may or may not have been deleted. */
+export const PURGE_UNKNOWN_CODE = 'unknown'
+export const PURGE_UNKNOWN =
+  'The request for it did not complete, so it may or may not have been deleted. Refresh the list to see before ' +
+  'trying again.'
+
+/** A row never sent, because the run stopped before it: still there. */
+export const PURGE_NOT_SENT_CODE = 'not_sent'
+export const PURGE_NOT_SENT = 'Not sent — the run stopped before it, so it is still there.'
+
+/**
+ * Delete everywhere, fifty at a time, one request after another — never in
+ * parallel: each company is a transaction that locks its people, and two
+ * requests at once would only queue on each other. A row the route did not
+ * reach in its time (`not_reached`) goes back on the queue; twice in a row
+ * with nothing reached, and it stops, so a route that never gets anywhere
+ * cannot loop for ever. A request that fails whole stops the run, and
+ * nothing is guessed about its rows (review, 2026-10-22: every one of them,
+ * and every row never sent, was answered "nothing was deleted" and counted
+ * kept, though the route commits each company as it goes):
+ *
+ *  - refused before it did anything — a 4xx: signed out, a role, a body it
+ *    would not read — its rows carry that refusal, which is true of them;
+ *  - anything else — a 5xx, a platform timeout, a dropped connection — its
+ *    rows are `unknown`: some or all may already be gone;
+ *  - every row not yet sent is `not_sent`, still there.
+ *
+ * Pure but for the `send` it is handed, so a test drives it with no network.
+ */
+export async function purgeInBatches(
+  ids: readonly string[],
+  send: (batch: readonly string[]) => Promise<DeleteSent>,
+  onProgress: (done: number, total: number) => void = () => {},
+  size: number = PURGE_BATCH,
+): Promise<{ readonly results: readonly BulkRowResult[]; readonly stopped: DeleteFailure | null }> {
+  let queue = [...new Set(ids)]
+  const total = queue.length
+  const results: BulkRowResult[] = []
+  let stalls = 0
+  onProgress(0, total)
+  while (queue.length > 0) {
+    const batch = queue.slice(0, size)
+    queue = queue.slice(size)
+    const r = await send(batch)
+    if (!r.ok) {
+      const refusedWhole = r.status !== undefined && r.status >= 400 && r.status < 500
+      for (const id of batch) {
+        results.push(
+          refusedWhole
+            ? { id, ok: false, code: r.failure.code, message: r.failure.message }
+            : { id, ok: false, code: PURGE_UNKNOWN_CODE, message: PURGE_UNKNOWN },
+        )
+      }
+      for (const id of queue) results.push({ id, ok: false, code: PURGE_NOT_SENT_CODE, message: PURGE_NOT_SENT })
+      return { results, stopped: r.failure }
+    }
+    const rows = bulkResultsFrom(r.body)
+    const answered = new Set(rows.map((x) => x.id))
+    const again: string[] = []
+    for (const row of rows) {
+      if (row.code === NOT_REACHED_CODE) again.push(row.id)
+      else results.push(row)
+    }
+    // A row the answer left out: nobody can tell whether it went.
+    for (const id of batch) {
+      if (!answered.has(id)) {
+        results.push({ id, ok: false, code: 'unanswered', message: 'The answer did not mention it. Reload the page to see whether it is still there.' })
+      }
+    }
+    onProgress(results.filter((x) => x.ok).length, total)
+    stalls = again.length === batch.length ? stalls + 1 : 0
+    if (stalls >= 2) {
+      for (const id of [...again, ...queue]) {
+        results.push({ id, ok: false, code: NOT_REACHED_CODE, message: 'Not reached — it is still there. Delete everywhere again.' })
+      }
+      return { results, stopped: null }
+    }
+    queue = [...again, ...queue]
+  }
+  return { results, stopped: null }
+}
+
+/** What one row of a run comes to: gone now, gone already, not known, or still there. */
+type PurgeFate = 'deleted' | 'gone' | 'unknown' | 'kept'
+
+function purgeFate(r: BulkRowResult): PurgeFate {
+  if (r.ok) return 'deleted'
+  // Another tab, a teammate, or this page's own earlier click took it first.
+  if (r.code === 'not_found') return 'gone'
+  if (r.code === PURGE_UNKNOWN_CODE || r.code === 'unanswered') return 'unknown'
+  return 'kept'
+}
+
+/**
+ * The line above the list and the pop-up, by fate (review, 2026-10-22): a
+ * company already gone is not "kept", and one whose request did not complete
+ * is neither deleted nor kept. Counts only.
+ */
+export function purgeSummary(results: readonly BulkRowResult[]): string {
+  const c = { deleted: 0, gone: 0, unknown: 0, kept: 0 }
+  for (const r of results) c[purgeFate(r)] += 1
+  const companies = (k: number): string => `${k} ${k === 1 ? 'company' : 'companies'}`
+  const rest = [
+    c.gone > 0 && `${c.gone} already gone`,
+    c.unknown > 0 && `${c.unknown} not known — refresh the list to see`,
+    c.kept > 0 && `${c.kept} not deleted`,
+  ].filter((x): x is string => typeof x === 'string')
+  if (c.deleted > 0) return `${[`${companies(c.deleted)} deleted`, ...rest].join('; ')}.`
+  if (rest.length === 0) return 'Nothing deleted.'
+  return `${c.unknown > 0 ? 'None confirmed deleted' : 'Nothing deleted'}: ${rest.join('; ')}.`
+}
+
+/** The pop-up's tone: success only when every row went (or was already gone), an error when none did. */
+export function purgeTone(results: readonly BulkRowResult[]): 'success' | 'info' | 'error' {
+  const fates = results.map(purgeFate)
+  if (fates.every((f) => f === 'deleted' || f === 'gone')) return 'success'
+  return fates.some((f) => f === 'deleted') ? 'info' : 'error'
+}
+
+/**
+ * The rows that did not go now, grouped under what happened to them —
+ * "Not deleted" with the writer's sentence, "Not known" for a request that
+ * did not complete, "Already gone" for one deleted before — the names under
+ * each, the sentence once.
+ */
+export function purgeGroups(
+  results: readonly BulkRowResult[],
+  labelOf: (id: string) => string,
+): { readonly heading: 'Not deleted' | 'Not known' | 'Already gone'; readonly message: string; readonly labels: readonly string[] }[] {
+  const HEADING = { kept: 'Not deleted', unknown: 'Not known', gone: 'Already gone' } as const
+  const groups = new Map<string, { heading: (typeof HEADING)[keyof typeof HEADING]; message: string; labels: string[] }>()
+  for (const r of results) {
+    const fate = purgeFate(r)
+    if (fate === 'deleted') continue
+    const heading = HEADING[fate]
+    const message =
+      fate === 'gone'
+        ? 'It was deleted already — from another tab, by a teammate, or a moment ago here.'
+        : fate === 'unknown'
+          ? PURGE_UNKNOWN
+          : (r.message ?? 'Not deleted.')
+    const key = `${heading}\u0000${message}`
+    const g = groups.get(key) ?? { heading, message, labels: [] }
+    g.labels.push(labelOf(r.id))
+    groups.set(key, g)
+  }
+  return [...groups.values()]
+}
+
+/** The ids a run settled for this page: deleted now, or found already gone — never offered again. */
+export function purgeSettledIds(results: readonly BulkRowResult[]): string[] {
+  return results.filter((r) => purgeFate(r) === 'deleted' || purgeFate(r) === 'gone').map((r) => r.id)
 }

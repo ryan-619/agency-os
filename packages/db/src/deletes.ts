@@ -19,7 +19,10 @@
  * outbound row (`awaiting_approval`, `approved`, `queued`) goes with what it
  * was for; a `refused` row is kept — it never went, and it is the record
  * that it was stopped — unless the delete would leave it naming nothing,
- * which 0008's `touches_names_a_subject` refuses.
+ * which 0008's `touches_names_a_subject` refuses. The one way past all of
+ * this is `companyPurge` (2026-10-22, "Delete everywhere" below): an owner's
+ * clean-up that takes a company and everything about it, and keeps only the
+ * suppression list — every "no" on file added to it first — and the audit log.
  *
  * Every writer is one transaction that locks what it removes `FOR UPDATE`
  * and asks its refusals again under that lock, so a reply, a claim or a
@@ -48,13 +51,15 @@
  * before its recipient — `companyDelete` states the cycles that leaves.
  */
 import { and, asc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm'
-import { isNoSiteDomain, pauseReasonClass } from '@agency/core'
+import { alias } from 'drizzle-orm/pg-core'
+import { isNoSiteDomain, normaliseEmail, normaliseLinkedIn, normalisePhone, pauseReasonClass } from '@agency/core'
 import * as schema from './schema.js'
 import type { AgencyDb } from './repository.js'
 import { appendAudit } from './approvals.js'
 import { DIGEST_OPT_OUT_FAILURES } from './digest.js'
 import { isReferencedRowRefusal } from './pg-errors.js'
-import { heldForUnrecordedSharedNumber, isSharedNumberOptOutPause } from './sms.js'
+import { heldForUnrecordedSharedNumber, isSharedNumberOptOutPause, sharedNumberHolderRowExists } from './sms.js'
+import { addSuppression } from './campaigns.js'
 
 /** Waiting to go and never sent: the only outbound rows a delete removes. */
 const LIVE_DRAFT = ['awaiting_approval', 'approved', 'queued'] as const
@@ -852,6 +857,795 @@ export function deletedCompanyWords(label: string, at: Date, noWebsite = false):
 }
 
 // ---------------------------------------------------------------------------
+// Delete everywhere (2026-10-22)
+// ---------------------------------------------------------------------------
+
+/**
+ * Delete everywhere (2026-10-22). The operator, asked and answered: "need to
+ * clear up all the previous companies, all of them from everywhere … cleaning
+ * the data should be simple, one click". So, beside `companyDelete` — which
+ * removes only what nothing outside the building ever depended on, and stays
+ * for anyone who wants that — a company can be PURGED: it and every row about
+ * it or its people go, whatever went or came.
+ *
+ * What stays, by the operator's choice: the suppression list (never touched
+ * but to ADD to it) and the audit log (append-only by trigger anyway). And
+ * one rule nobody chose away: **a "no" is never lost.** Before anybody is
+ * deleted, in the same transaction, every key a "no" stands on goes on the
+ * suppression list (`purgeKeys`), source `erasure` — the purge erases the
+ * person's record and keeps their opt-out, which is that source's meaning,
+ * so 0018's CHECK needs no new value and there is no migration:
+ *
+ *  - a recorded refusal on a channel — their own address on that channel,
+ *    and every address a message to them on it went to;
+ *  - an opted-out reply — the address it came FROM (it may be a colleague's,
+ *    who is the one who asked), never the domain;
+ *  - an opted-out call — the other party's number; a call or visit task
+ *    where they asked to stop — the number that outcome suppressed, read
+ *    from the audit rows its transaction wrote (kept again in case a person
+ *    removed it since), never the company's phone as it reads now;
+ *  - a pause of their own unrecorded opt-out or an unfinished erasure, or a
+ *    `DIGEST_OPT_OUT_FAILURES` row naming them — every key of theirs on the
+ *    channel the row names, or on every channel where it names none;
+ *  - an unsubscribe's pause — their email keys;
+ *  - a shared number's STOP that could not be recorded (the hard hold, or a
+ *    row listing them that still governs) — the number on their row.
+ *
+ * A person who never said no gets no suppression: a guessed address must not
+ * be blocked for ever. A key on a person's ROW that cannot be read refuses
+ * (a person can correct it); a historical one is skipped, as an erasure skips
+ * it — nothing can ever be sent to a string that does not parse. A "no" with
+ * no key of theirs on file at all — a refusal of calls from somebody with
+ * only an email address — has nothing to keep, and the purge goes on and
+ * counts it (`noKeyNos`), as an erasure does (review, 2026-10-22: refusing
+ * kept the company for good, and the only way out it named, an erasure,
+ * loses the same "no" and suppresses more). A suppression the database will
+ * not write refuses. Each refusal is `opt_out_not_recorded`, and nothing is
+ * written.
+ *
+ * And an email that went keeps what its opt-out needs (0032,
+ * `purged_messages`): its id, its Message-ID, the address it went to and
+ * when — so an unsubscribe click on it, or a reply to it asking to stop, is
+ * still recorded after the delete (review, 2026-10-22: it answered "This link
+ * is not valid." and dropped the reply). Pruned `PURGED_MESSAGE_KEEP_DAYS`
+ * after the delete.
+ *
+ * The only other refusals: `not_found` (missing, malformed, another org's)
+ * and `in_flight` — a message about the company is `sending` right now.
+ * A won deal, a sent quote or proposal, sent messages, replies, calls and a
+ * held meeting all go.
+ *
+ * Lock order is `companyDelete`'s: its people in id order, the company, its
+ * people again, then its quotes, proposals, meetings, tasks and deals, then
+ * every message about it (`FOR UPDATE`, so the worker's claim waits and then
+ * finds nothing), its calls and its people's consents (a "no" recorded
+ * meanwhile is waited for and read). Then the suppressions, then the deletes:
+ * calls, tasks, answers to replies, every other message, proposals' share
+ * links and proposals (`proposals.scan_id` is RESTRICT, so before scans),
+ * share links, quotes, meetings, notes, deals, scans (findings and scores
+ * cascade), site audits, research, consents, follow-up runs, the people and
+ * the company. Reply suggestions and draft originals go with their message.
+ * Message templates and users are never touched.
+ *
+ * Its `company.deleted` row carries `purged: true`, what went by count, and
+ * the suppressions kept — and the same domain, name and place id as
+ * `companyDelete`'s (a booking page's `.inbound` placeholder kept out), so
+ * `deletedCompanyKeys` keeps the night shift and the agent from filing it
+ * again.
+ */
+export type CompanyPurgeCode = 'in_flight' | 'opt_out_not_recorded'
+
+export interface CompanyPurgeCounts {
+  readonly contacts: number
+  /** Every message about it, both directions. */
+  readonly messages: number
+  /** Of those, the ones that came in. */
+  readonly replies: number
+  readonly calls: number
+  readonly consents: number
+  readonly notes: number
+  readonly tasks: number
+  readonly meetings: number
+  readonly proposals: number
+  readonly quotes: number
+  /** Share links (audit pages, previews, quotes) and proposal share links. */
+  readonly links: number
+  readonly deals: number
+  readonly scans: number
+  readonly research: number
+  readonly siteAudits: number
+  /** Suppression rows this purge wrote: a "no" that was not on the list yet. */
+  readonly suppressionsWritten: number
+  /** Every key a "no" stands on, written now or already there. */
+  readonly suppressionsKept: number
+  /** A "no" with no address or number of theirs on file to keep it by: nothing to write, counted. */
+  readonly noKeyNos: number
+  /** Emails that went, whose id, Message-ID and address are kept so their opt-out still records (0032). */
+  readonly messagesKept: number
+}
+
+export type CompanyPurgeResult = ({ readonly ok: true } & CompanyPurgeCounts) | DeleteRefusal<CompanyPurgeCode>
+
+/** The suppression kinds a person's own key can be — never `domain`, which silences a whole company. */
+type KeyFamily = 'email' | 'linkedin' | 'phone'
+
+const ALL_FAMILIES: readonly KeyFamily[] = ['email', 'linkedin', 'phone']
+
+const FAMILY_OF_CHANNEL: Readonly<Record<string, KeyFamily>> = {
+  email: 'email',
+  linkedin: 'linkedin',
+  sms: 'phone',
+  voice: 'phone',
+  whatsapp: 'phone',
+}
+
+const FAMILY_WORDS: Readonly<Record<KeyFamily, string>> = {
+  email: 'email address',
+  linkedin: 'LinkedIn profile',
+  phone: 'phone number',
+}
+
+const familiesOf = (channel: string | null): readonly KeyFamily[] => {
+  const one = channel ? FAMILY_OF_CHANNEL[channel] : undefined
+  return one ? [one] : ALL_FAMILIES
+}
+
+/** One key a purge leaves on the suppression list, and why — words that never carry the value. */
+interface KeptNo {
+  readonly kind: KeyFamily
+  readonly value: string
+  readonly why: string
+}
+
+/** A "no" of one person's own, the families of their keys it stands on. */
+interface OwnNo {
+  readonly contactId: string
+  readonly families: readonly KeyFamily[]
+  readonly why: string
+  /** A shared number's STOP: the number on their row, never their history. */
+  readonly rowOnly?: boolean
+}
+
+interface PurgePerson {
+  readonly id: string
+  readonly email: string | null
+  readonly phone: string | null
+  readonly linkedinUrl: string | null
+  readonly pausedReason: string | null
+}
+
+interface PurgeKeyInput {
+  readonly label: string
+  readonly people: readonly PurgePerson[]
+  readonly consents: readonly { readonly contactId: string; readonly channel: string; readonly granted: boolean }[]
+  readonly touches: readonly {
+    readonly contactId: string | null
+    readonly direction: string
+    readonly channel: string
+    readonly recipient: string | null
+    readonly replyKind: string | null
+  }[]
+  readonly calls: readonly {
+    readonly contactId: string | null
+    readonly direction: string
+    readonly fromNumber: string | null
+    readonly toNumber: string | null
+    readonly optedOutAt: Date | null
+  }[]
+  /** `DIGEST_OPT_OUT_FAILURES` rows naming a person here, by subject or `detail.contactId`. */
+  readonly unrecorded: readonly { readonly contactId: string; readonly action: string; readonly channel: string | null }[]
+  /** People holding a number whose STOP could not be recorded. */
+  readonly sharedNumber: ReadonlySet<string>
+  /**
+   * The numbers a call or visit task's "asked to stop" outcome suppressed
+   * (`recordsAnAskToStop`), read from that outcome's own audit rows — or the
+   * company's phone, for an outcome no row records.
+   */
+  readonly askedToStopPhones: readonly string[]
+}
+
+/** One value, read as the suppression list stores it; a company page is no person's key (erasure.ts). */
+function readKeyOf(family: KeyFamily, raw: string): { kind: KeyFamily; value: string } | 'unreadable' | 'company_page' {
+  const value = family === 'email' ? normaliseEmail(raw) : family === 'phone' ? normalisePhone(raw) : normaliseLinkedIn(raw)
+  if (!value) return 'unreadable'
+  if (family === 'linkedin' && value.startsWith('company/')) return 'company_page'
+  return { kind: family, value }
+}
+
+/**
+ * Every key the purge must leave on the suppression list, or the sentence
+ * that refuses it. Pure over rows the writer read under its locks.
+ */
+function purgeKeys(
+  input: PurgeKeyInput,
+): { readonly keys: readonly KeptNo[]; readonly noKeyNos: number } | { readonly problem: string } {
+  const keys = new Map<string, KeptNo>()
+  const add = (k: { kind: KeyFamily; value: string }, why: string): void => {
+    const id = `${k.kind}\u0000${k.value}`
+    if (!keys.has(id)) keys.set(id, { kind: k.kind, value: k.value, why })
+  }
+  const label = input.label
+
+  // An opted-out reply: the address it came from — the colleague's, when a
+  // colleague asked. An opted-out call: the other party's number. History
+  // that cannot be read is skipped: nothing can be sent to it.
+  for (const t of input.touches) {
+    if (t.direction !== 'in' || t.replyKind !== 'opted_out' || !t.recipient?.trim()) continue
+    const family = FAMILY_OF_CHANNEL[t.channel]
+    if (!family) continue
+    const k = readKeyOf(family, t.recipient)
+    if (typeof k === 'object') add(k, 'a reply asked to stop')
+  }
+  for (const c of input.calls) {
+    if (!c.optedOutAt) continue
+    const theirs = c.direction === 'in' ? c.fromNumber : c.toNumber
+    if (!theirs?.trim()) continue
+    const k = readKeyOf('phone', theirs)
+    if (typeof k === 'object') add(k, 'a caller asked to stop')
+  }
+  // A call or visit where they asked to stop wrote the number on the list
+  // then, or the outcome was refused (`tasksRecordOutcome`); kept again here
+  // in case a person has removed it since. A number that no longer reads was
+  // the one suppressed at the time, and nothing can be sent to it now.
+  for (const raw of input.askedToStopPhones) {
+    if (!raw.trim()) continue
+    const k = readKeyOf('phone', raw)
+    if (typeof k === 'object') add(k, 'they asked to stop on a call')
+  }
+
+  // Each person's own "no".
+  const nos: OwnNo[] = []
+  for (const c of input.consents) {
+    if (!c.granted) nos.push({ contactId: c.contactId, families: familiesOf(c.channel), why: `they said no to ${c.channel}` })
+  }
+  for (const p of input.people) {
+    if (input.sharedNumber.has(p.id)) {
+      nos.push({ contactId: p.id, families: ['phone'], why: 'a text from a number they hold asked to stop', rowOnly: true })
+    }
+    // The hard hold reads as class `opt_out_not_recorded`; it is the number's, above.
+    if (isSharedNumberOptOutPause(p.pausedReason)) continue
+    const pausedFor = p.pausedReason ? pauseReasonClass(p.pausedReason) : null
+    if (pausedFor === 'opt_out_not_recorded') {
+      nos.push({ contactId: p.id, families: ALL_FAMILIES, why: 'an opt-out of theirs could not be recorded' })
+    } else if (pausedFor === 'erasure') {
+      nos.push({ contactId: p.id, families: ALL_FAMILIES, why: 'an erasure of theirs did not finish' })
+    } else if (pausedFor === 'unsubscribed') {
+      nos.push({ contactId: p.id, families: ['email'], why: 'they unsubscribed' })
+    }
+  }
+  for (const row of input.unrecorded) {
+    if (row.action === 'contact.opt_out_not_recorded') {
+      nos.push({ contactId: row.contactId, families: familiesOf(row.channel), why: 'an opt-out of theirs could not be recorded' })
+    } else if (row.action === 'unsubscribe.not_recorded') {
+      nos.push({ contactId: row.contactId, families: ['email'], why: 'an unsubscribe of theirs could not be recorded' })
+    } else {
+      nos.push({ contactId: row.contactId, families: ALL_FAMILIES, why: 'an erasure of theirs did not finish' })
+    }
+  }
+
+  const byId = new Map(input.people.map((p) => [p.id, p]))
+  /** What went to them, or came from a call with them, on a family's channels. */
+  const historyOf = (contactId: string, family: KeyFamily): string[] => {
+    const out: string[] = []
+    for (const t of input.touches) {
+      if (t.contactId === contactId && t.direction === 'out' && t.recipient?.trim() && FAMILY_OF_CHANNEL[t.channel] === family) {
+        out.push(t.recipient)
+      }
+    }
+    if (family === 'phone') {
+      for (const c of input.calls) {
+        const theirs = c.direction === 'in' ? c.fromNumber : c.toNumber
+        if (c.contactId === contactId && theirs?.trim()) out.push(theirs)
+      }
+    }
+    return out
+  }
+
+  let noKeyNos = 0
+  for (const no of nos) {
+    const p = byId.get(no.contactId)
+    if (!p) continue
+    let found = 0
+    for (const family of no.families) {
+      const onRow = family === 'email' ? p.email : family === 'phone' ? p.phone : p.linkedinUrl
+      if (onRow?.trim()) {
+        const k = readKeyOf(family, onRow)
+        if (k === 'unreadable') {
+          return {
+            problem:
+              `A person at ${label} holds a “no” — ${no.why} — and the ${FAMILY_WORDS[family]} on their row cannot be ` +
+              'read, so it cannot go on the suppression list. Correct it on their row on /contacts' +
+              `${family === 'phone' ? ' (a number needs a + and its country code)' : ''}, then delete everywhere ` +
+              'again. Nothing was deleted.',
+          }
+        }
+        if (typeof k === 'object') {
+          add(k, no.why)
+          found += 1
+        }
+      }
+      if (no.rowOnly) continue
+      for (const raw of historyOf(p.id, family)) {
+        const k = readKeyOf(family, raw)
+        if (typeof k === 'object') {
+          add(k, no.why)
+          found += 1
+        }
+      }
+    }
+    // Nothing of theirs on file to key it by: nothing can be kept, and
+    // nothing on file can reach them on that channel either. Counted.
+    if (found === 0) noKeyNos += 1
+  }
+  return {
+    keys: [...keys.values()].sort((a, b) => a.kind.localeCompare(b.kind) || a.value.localeCompare(b.value)),
+    noKeyNos,
+  }
+}
+
+/** The suppression list would not take a row: nothing goes, every "no" on file stays as it was. */
+const PURGE_SUPPRESSION_FAILED =
+  'The suppression list could not be written, so nothing was deleted — the company and every “no” on file stay ' +
+  'as they were. Try again; if it fails again, a person has to look.'
+
+/**
+ * Delete a company everywhere: it, its people, and every row about either
+ * (see the section's header). Refused only when it is not there, while a
+ * message about it is being sent, or when a "no" on file could not be kept
+ * on the suppression list.
+ */
+export async function companyPurge(
+  db: AgencyDb,
+  args: DeleteArgs & { readonly companyId: string; readonly now?: Date },
+): Promise<CompanyPurgeResult> {
+  const { orgId } = args
+  const companyId = uuidOf(args.companyId)
+  if (!companyId) return notFound('company')
+  const day = (args.now ?? new Date()).toISOString().slice(0, 10)
+  return inOne<CompanyPurgeResult, CompanyPurgeCode>(db, async (tx) => {
+    const peopleOf = () =>
+      tx
+        .select({
+          id: schema.contacts.id,
+          email: schema.contacts.email,
+          phone: schema.contacts.phone,
+          linkedinUrl: schema.contacts.linkedinUrl,
+          pausedReason: schema.contacts.pausedReason,
+        })
+        .from(schema.contacts)
+        .where(and(eq(schema.contacts.orgId, orgId), eq(schema.contacts.companyId, companyId)))
+        .orderBy(asc(schema.contacts.id))
+        .for('update')
+    // Its people, then the company, then its people again: companyDelete's order.
+    await peopleOf()
+    const [company] = await tx
+      .select({
+        id: schema.companies.id,
+        domain: schema.companies.domain,
+        name: schema.companies.name,
+        googlePlaceId: schema.companies.googlePlaceId,
+        phone: schema.companies.phone,
+      })
+      .from(schema.companies)
+      .where(and(eq(schema.companies.orgId, orgId), eq(schema.companies.id, companyId)))
+      .limit(1)
+      .for('update')
+    if (!company) refuse('not_found', notFound('company').message)
+    const people = await peopleOf()
+    const ids = people.map((p) => p.id)
+    const label = companyLabel(company)
+
+    // The rows a teammate's writer may be changing, in companyDelete's order,
+    // so a write in flight is waited for rather than cascaded under it.
+    await tx
+      .select({ id: schema.quotes.id })
+      .from(schema.quotes)
+      .where(and(eq(schema.quotes.orgId, orgId), eq(schema.quotes.companyId, companyId)))
+      .orderBy(asc(schema.quotes.id))
+      .for('update')
+    const proposals = await tx
+      .select({ id: schema.proposals.id })
+      .from(schema.proposals)
+      .where(and(eq(schema.proposals.orgId, orgId), eq(schema.proposals.companyId, companyId)))
+      .orderBy(asc(schema.proposals.id))
+      .for('update')
+    await tx
+      .select({ id: schema.meetings.id })
+      .from(schema.meetings)
+      .where(and(eq(schema.meetings.orgId, orgId), eq(schema.meetings.companyId, companyId)))
+      .orderBy(asc(schema.meetings.id))
+      .for('update')
+    const tasks = await tx
+      .select({ id: schema.tasks.id, kind: schema.tasks.kind, doneAt: schema.tasks.doneAt, outcome: schema.tasks.outcome })
+      .from(schema.tasks)
+      .where(and(eq(schema.tasks.orgId, orgId), eq(schema.tasks.companyId, companyId)))
+      .orderBy(asc(schema.tasks.id))
+      .for('update')
+    await tx
+      .select({ id: schema.deals.id })
+      .from(schema.deals)
+      .where(and(eq(schema.deals.orgId, orgId), eq(schema.deals.companyId, companyId)))
+      .orderBy(asc(schema.deals.id))
+      .for('update')
+
+    // Every message about it, locked whatever its status: the worker's claim
+    // (`approved` → `sending`) waits for this transaction and then finds no row.
+    const aboutIt = (): SQL =>
+      and(
+        eq(schema.touches.orgId, orgId),
+        ids.length > 0
+          ? or(eq(schema.touches.companyId, companyId), inArray(schema.touches.contactId, ids))!
+          : eq(schema.touches.companyId, companyId),
+      )!
+    const touches = await tx
+      .select({
+        id: schema.touches.id,
+        contactId: schema.touches.contactId,
+        direction: schema.touches.direction,
+        channel: schema.touches.channel,
+        status: schema.touches.status,
+        recipient: schema.touches.recipient,
+        replyKind: schema.touches.replyKind,
+        providerId: schema.touches.providerId,
+        sentAt: schema.touches.sentAt,
+      })
+      .from(schema.touches)
+      .where(aboutIt())
+      .orderBy(asc(schema.touches.id))
+      .for('update')
+    if (touches.some((t) => t.direction === 'out' && t.status === 'sending')) {
+      refuse('in_flight', `A message about ${label} is being sent right now. Try again in a minute. Nothing was deleted.`)
+    }
+    // Its messages again, as a subquery: a company with thousands of them is
+    // one statement, never a list of thousands of bound ids.
+    const itsMessages = () => tx.select({ id: schema.touches.id }).from(schema.touches).where(aboutIt())
+
+    const callScope = [eq(schema.calls.companyId, companyId)]
+    if (ids.length > 0) callScope.push(inArray(schema.calls.contactId, ids))
+    if (touches.length > 0) callScope.push(inArray(schema.calls.touchId, itsMessages()))
+    const calls = await tx
+      .select({
+        id: schema.calls.id,
+        contactId: schema.calls.contactId,
+        direction: schema.calls.direction,
+        fromNumber: schema.calls.fromNumber,
+        toNumber: schema.calls.toNumber,
+        optedOutAt: schema.calls.optedOutAt,
+      })
+      .from(schema.calls)
+      .where(and(eq(schema.calls.orgId, orgId), or(...callScope)))
+      .orderBy(asc(schema.calls.id))
+      .for('update')
+
+    // Their consent rows, locked whatever they say (contactKeepReasons' rule:
+    // a yes turning into a no is an UPDATE that takes no lock on the person).
+    const consents =
+      ids.length > 0
+        ? await tx
+            .select({ contactId: schema.consents.contactId, channel: schema.consents.channel, granted: schema.consents.granted })
+            .from(schema.consents)
+            .where(and(eq(schema.consents.orgId, orgId), inArray(schema.consents.contactId, ids)))
+            .orderBy(asc(schema.consents.id))
+            .for('update')
+        : []
+
+    // The rows a writer leaves when it KNEW an opt-out failed to store,
+    // naming a person here by subject or `detail.contactId` — what /inbox
+    // and Resume read (never `detail.filedUnder`: a colleague's stop is not
+    // theirs, and its address is on the reply, read above).
+    const asked = new Set(ids)
+    const unrecorded: { contactId: string; action: string; channel: string | null }[] = []
+    if (ids.length > 0) {
+      const rows = await tx
+        .select({
+          action: schema.auditLog.action,
+          subjectType: schema.auditLog.subjectType,
+          subjectId: schema.auditLog.subjectId,
+          named: sql<string | null>`${schema.auditLog.detail}->>'contactId'`,
+          channel: sql<string | null>`${schema.auditLog.detail}->>'channel'`,
+        })
+        .from(schema.auditLog)
+        .where(
+          and(
+            eq(schema.auditLog.orgId, orgId),
+            inArray(schema.auditLog.action, [...DIGEST_OPT_OUT_FAILURES]),
+            or(
+              and(eq(schema.auditLog.subjectType, 'contact'), inArray(schema.auditLog.subjectId, ids)),
+              inArray(sql`${schema.auditLog.detail}->>'contactId'`, ids),
+            ),
+          ),
+        )
+      for (const row of rows) {
+        const who =
+          row.subjectType === 'contact' && row.subjectId && asked.has(row.subjectId)
+            ? row.subjectId
+            : row.named && asked.has(row.named)
+              ? row.named
+              : null
+        if (who) unrecorded.push({ contactId: who, action: row.action, channel: row.channel })
+      }
+    }
+
+    // A shared number's STOP that could not be recorded: the hard hold on
+    // their pause, or a row that lists them and still governs them.
+    const sharedNumber = new Set<string>()
+    for (const p of people) {
+      if (isSharedNumberOptOutPause(p.pausedReason)) {
+        sharedNumber.add(p.id)
+        continue
+      }
+      if (!p.phone) continue
+      const listed = await tx
+        .select({ id: schema.contacts.id })
+        .from(schema.contacts)
+        .where(and(eq(schema.contacts.orgId, orgId), eq(schema.contacts.id, p.id), sharedNumberHolderRowExists(orgId, p.id)))
+        .limit(1)
+      if (listed.length > 0) sharedNumber.add(p.id)
+    }
+
+    // A call or visit where they asked to stop: the number THAT outcome
+    // suppressed, never the company's phone as it reads now — a listing
+    // refresh or an edit may have changed it since, and a number that never
+    // said no must not be blocked for ever (review, 2026-10-22).
+    const askedToStop = tasks.filter((t) => (t.kind === 'call' || t.kind === 'visit') && recordsAnAskToStop(t)).map((t) => t.id)
+    const askedToStopPhones = await askedToStopNumbers(tx, orgId, askedToStop, company.phone)
+    const kept = purgeKeys({ label, people, consents, touches, calls, unrecorded, sharedNumber, askedToStopPhones })
+    if ('problem' in kept) refuse('opt_out_not_recorded', kept.problem)
+
+    // The "no"s first. Sequential: one connection, and the first failure stops the rest.
+    const where = label === 'this company' ? 'their company' : label
+    let suppressionsWritten = 0
+    for (const k of kept.keys) {
+      let r: Awaited<ReturnType<typeof addSuppression>>
+      try {
+        r = await addSuppression(tx, {
+          orgId,
+          kind: k.kind,
+          value: k.value,
+          reason: `${k.why} — kept when ${where} was deleted everywhere, ${day}`,
+          source: 'erasure',
+        })
+      } catch {
+        refuse('opt_out_not_recorded', PURGE_SUPPRESSION_FAILED)
+      }
+      if (!r.ok) refuse('opt_out_not_recorded', PURGE_SUPPRESSION_FAILED)
+      if (!r.alreadyPresent) suppressionsWritten += 1
+    }
+
+    // What an email that went needs for its opt-out to be recorded later —
+    // its id (the unsubscribe token's), its Message-ID (a reply's), the
+    // address it went to — kept before the message goes (0032). Nothing that
+    // names a company or a person here; nobody is suppressed by it.
+    const messagesKept = await keepWhatAnOptOutNeeds(tx, orgId, touches)
+
+    // Then everything about it. Calls first: an outbound call must name its
+    // message (`calls_outbound_names_its_touch`), which SET NULL would undo.
+    const callsGone = await tx
+      .delete(schema.calls)
+      .where(and(eq(schema.calls.orgId, orgId), or(...callScope)))
+      .returning({ id: schema.calls.id })
+    // Its tasks, and any task hanging off one of its messages (a LinkedIn step).
+    const taskScope = [eq(schema.tasks.companyId, companyId)]
+    if (touches.length > 0) taskScope.push(inArray(schema.tasks.touchId, itsMessages()))
+    const tasksGone = await tx
+      .delete(schema.tasks)
+      .where(and(eq(schema.tasks.orgId, orgId), or(...taskScope)))
+      .returning({ id: schema.tasks.id })
+    // Answers to replies, then every other message; a reply suggestion and a
+    // draft's original go with theirs (CASCADE).
+    const answers = await tx
+      .delete(schema.touches)
+      .where(and(aboutIt(), isNotNull(schema.touches.answersTouchId)))
+      .returning({ direction: schema.touches.direction })
+    const others = await tx.delete(schema.touches).where(aboutIt()).returning({ direction: schema.touches.direction })
+    const messages = [...answers, ...others]
+
+    const proposalShares =
+      proposals.length > 0
+        ? await tx
+            .delete(schema.proposalShares)
+            .where(
+              and(
+                eq(schema.proposalShares.orgId, orgId),
+                inArray(
+                  schema.proposalShares.proposalId,
+                  tx
+                    .select({ id: schema.proposals.id })
+                    .from(schema.proposals)
+                    .where(and(eq(schema.proposals.orgId, orgId), eq(schema.proposals.companyId, companyId))),
+                ),
+              ),
+            )
+            .returning({ id: schema.proposalShares.id })
+        : []
+    const proposalsGone = await tx
+      .delete(schema.proposals)
+      .where(and(eq(schema.proposals.orgId, orgId), eq(schema.proposals.companyId, companyId)))
+      .returning({ id: schema.proposals.id })
+    const linksGone = await tx
+      .delete(schema.shareLinks)
+      .where(and(eq(schema.shareLinks.orgId, orgId), eq(schema.shareLinks.companyId, companyId)))
+      .returning({ id: schema.shareLinks.id })
+    const quotesGone = await tx
+      .delete(schema.quotes)
+      .where(and(eq(schema.quotes.orgId, orgId), eq(schema.quotes.companyId, companyId)))
+      .returning({ id: schema.quotes.id })
+    const meetingsGone = await tx
+      .delete(schema.meetings)
+      .where(and(eq(schema.meetings.orgId, orgId), eq(schema.meetings.companyId, companyId)))
+      .returning({ id: schema.meetings.id })
+    const noteScope = [eq(schema.notes.companyId, companyId)]
+    if (ids.length > 0) noteScope.push(inArray(schema.notes.contactId, ids))
+    const notesGone = await tx
+      .delete(schema.notes)
+      .where(and(eq(schema.notes.orgId, orgId), or(...noteScope)))
+      .returning({ id: schema.notes.id })
+    const dealsGone = await tx
+      .delete(schema.deals)
+      .where(and(eq(schema.deals.orgId, orgId), eq(schema.deals.companyId, companyId)))
+      .returning({ id: schema.deals.id })
+    const scansGone = await tx
+      .delete(schema.scans)
+      .where(and(eq(schema.scans.orgId, orgId), eq(schema.scans.companyId, companyId)))
+      .returning({ id: schema.scans.id })
+    const auditsGone = await tx
+      .delete(schema.siteAudits)
+      .where(and(eq(schema.siteAudits.orgId, orgId), eq(schema.siteAudits.companyId, companyId)))
+      .returning({ id: schema.siteAudits.id })
+    const researchGone = await tx
+      .delete(schema.companyResearch)
+      .where(and(eq(schema.companyResearch.orgId, orgId), eq(schema.companyResearch.companyId, companyId)))
+      .returning({ id: schema.companyResearch.id })
+    let consentsGone = 0
+    if (ids.length > 0) {
+      consentsGone = (
+        await tx
+          .delete(schema.consents)
+          .where(and(eq(schema.consents.orgId, orgId), inArray(schema.consents.contactId, ids)))
+          .returning({ id: schema.consents.id })
+      ).length
+      await tx.delete(schema.sequenceRuns).where(and(eq(schema.sequenceRuns.orgId, orgId), inArray(schema.sequenceRuns.contactId, ids)))
+      await tx.delete(schema.contacts).where(and(eq(schema.contacts.orgId, orgId), inArray(schema.contacts.id, ids)))
+    }
+    await tx.delete(schema.companies).where(and(eq(schema.companies.orgId, orgId), eq(schema.companies.id, companyId)))
+
+    const counts: CompanyPurgeCounts = {
+      contacts: ids.length,
+      messages: messages.length,
+      replies: messages.filter((m) => m.direction === 'in').length,
+      calls: callsGone.length,
+      consents: consentsGone,
+      notes: notesGone.length,
+      tasks: tasksGone.length,
+      meetings: meetingsGone.length,
+      proposals: proposalsGone.length,
+      quotes: quotesGone.length,
+      links: linksGone.length + proposalShares.length,
+      deals: dealsGone.length,
+      scans: scansGone.length,
+      research: researchGone.length,
+      siteAudits: auditsGone.length,
+      suppressionsWritten,
+      suppressionsKept: kept.keys.length,
+      noKeyNos: kept.noKeyNos,
+      messagesKept,
+    }
+    // companyDelete's keys, so `deletedCompanyKeys` reads a purge as a delete;
+    // a booking page's `.inbound` placeholder is a person's address, and out.
+    const inbound = company.domain.endsWith('.inbound')
+    await appendAudit(tx, {
+      orgId,
+      actor: args.actor,
+      action: 'company.deleted',
+      subjectType: 'company',
+      subjectId: companyId,
+      detail: {
+        purged: true,
+        domain: inbound ? null : company.domain,
+        name: inbound ? null : company.name,
+        placeId: company.googlePlaceId,
+        ...counts,
+      },
+    })
+    return { ok: true as const, ...counts }
+  })
+}
+
+/** The statuses of an email that went, or may have: the ones an unsubscribe link or a reply can name. */
+const WENT_BY_EMAIL: readonly string[] = ['sent', 'delivered', 'bounced', 'replied', 'failed']
+
+/** How many rows one INSERT into `purged_messages` takes: five parameters each, well inside Postgres's limit. */
+const KEEP_CHUNK = 500
+
+/**
+ * Keep what an opt-out from an email that went needs (0032): its id, its
+ * Message-ID, the address it went to (as the suppression list stores it) and
+ * when. An address that does not read was never deliverable, and nothing can
+ * be suppressed by it; it is skipped. Returns how many were kept.
+ */
+async function keepWhatAnOptOutNeeds(
+  tx: AgencyDb,
+  orgId: string,
+  touches: readonly {
+    readonly id: string
+    readonly direction: string
+    readonly channel: string
+    readonly status: string
+    readonly recipient: string | null
+    readonly providerId: string | null
+    readonly sentAt: Date | null
+  }[],
+): Promise<number> {
+  const rows = touches.flatMap((t) => {
+    if (t.direction !== 'out' || t.channel !== 'email' || !WENT_BY_EMAIL.includes(t.status) || !t.recipient) return []
+    const recipient = normaliseEmail(t.recipient)
+    if (!recipient) return []
+    const providerId = t.providerId && t.providerId.length <= 998 ? t.providerId : null
+    return [{ orgId, touchId: t.id, providerId, recipient, sentAt: t.sentAt }]
+  })
+  let kept = 0
+  for (let i = 0; i < rows.length; i += KEEP_CHUNK) {
+    const written = await tx
+      .insert(schema.purgedMessages)
+      .values(rows.slice(i, i + KEEP_CHUNK))
+      .onConflictDoNothing()
+      .returning({ id: schema.purgedMessages.id })
+    kept += written.length
+  }
+  return kept
+}
+
+/**
+ * The numbers the "asked to stop" outcomes of these tasks suppressed. That
+ * outcome writes its suppression's audit row (`suppression.added`, or
+ * `suppression.already_present`, carrying the value) and `task.outcome_recorded`
+ * in ONE transaction (`tasksRecordOutcome`), so the two rows share the
+ * transaction's `created_at` and actor — the pair is found by that, compared
+ * in SQL. An outcome with no such row (written by hand) falls back to the
+ * company's phone, the only number it could have been recorded against.
+ */
+async function askedToStopNumbers(
+  tx: AgencyDb,
+  orgId: string,
+  taskIds: readonly string[],
+  companyPhone: string | null,
+): Promise<string[]> {
+  if (taskIds.length === 0) return []
+  const outcome = alias(schema.auditLog, 'outcome')
+  const added = alias(schema.auditLog, 'added')
+  const rows = await tx
+    .select({ taskId: outcome.subjectId, value: sql<string | null>`${added.detail}->>'value'` })
+    .from(outcome)
+    .innerJoin(
+      added,
+      and(
+        eq(added.orgId, outcome.orgId),
+        eq(added.createdAt, outcome.createdAt),
+        eq(added.actor, outcome.actor),
+        inArray(added.action, ['suppression.added', 'suppression.already_present']),
+        sql`${added.detail}->>'kind' = 'phone'`,
+      ),
+    )
+    .where(
+      and(
+        eq(outcome.orgId, orgId),
+        eq(outcome.action, 'task.outcome_recorded'),
+        eq(outcome.subjectType, 'task'),
+        inArray(outcome.subjectId, [...taskIds]),
+        sql`${outcome.detail}->>'outcome' = 'asked_to_stop'`,
+      ),
+    )
+  const found = new Map<string, string>()
+  for (const r of rows) if (r.taskId && r.value) found.set(r.taskId, r.value)
+  const out = new Set<string>()
+  for (const id of taskIds) {
+    const n = found.get(id) ?? companyPhone
+    if (n) out.add(n)
+  }
+  return [...out]
+}
+
+// ---------------------------------------------------------------------------
 // Deals, meetings, proposals, quotes, tasks
 // ---------------------------------------------------------------------------
 
@@ -1059,14 +1853,12 @@ export async function quotesEverSent(db: AgencyDb, orgId: string, quoteIds: read
 /**
  * Delete a draft quote that never went out; a sent one is withdrawn
  * instead, and stays — and so does one sent and then revised back to a
- * draft (`quotesEverSent`): its number is in a buyer's hands, and deleted,
- * the next quote raised would take it. Stated residual: the next quote
- * raised this year may take a deleted draft's number, because `nextNumber`
- * counts from the highest one on file. That draft was never marked sent and
- * never had a link, but its Print/PDF shows the number with no "draft" on
- * it, and a person may have handed that to a buyer by hand — then two
- * offers carry one number. A company's delete takes its drafts the same
- * way, and its row records how many, not their numbers.
+ * draft (`quotesEverSent`): its number is in a buyer's hands, and the quote
+ * is the record of what they were offered. A deleted draft's number is never
+ * raised again: `nextNumber` reads every `quote.created` audit row as well as
+ * the quotes on file (review, 2026-10-22; it counted the table alone, and the
+ * next quote took the number of a draft whose Print/PDF a person may have
+ * handed a buyer). A company's delete takes its drafts the same way.
  */
 export async function quoteDelete(db: AgencyDb, args: DeleteArgs & { readonly quoteId: string }): Promise<QuoteDeleteResult> {
   const { orgId } = args

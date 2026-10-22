@@ -61,6 +61,14 @@
  * the person's; `approveDraft` locks a draft before its recipient) are
  * stated in deletes.ts and CLAUDE.md: Postgres aborts one side with 40P01,
  * and nothing is half-written.
+ *
+ * Delete everywhere (2026-10-22): `companyPurge` takes the company's order
+ * exactly — its people in id order, the company, its quotes, proposals,
+ * meetings, tasks and deals — and then locks every message about it, its
+ * calls and its people's consents, each whatever its state and in id order,
+ * before it writes a suppression or deletes a row: the worker's claim of an
+ * approved message waits for it and then finds nothing to send, and a "no"
+ * recorded meanwhile is waited for and read.
  */
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
@@ -320,6 +328,47 @@ describe('contact before touch', () => {
     const from = fn.indexOf('.from(schema.tasks)')
     const lock = fn.indexOf(".for('update')", from)
     expect(fn.slice(from, lock)).not.toContain('schema.tasks.kind')
+  })
+
+  it('a company’s purge locks as its delete does, then every message, call and consent, before it writes anything', () => {
+    const fn = body('export async function companyPurge(', deletes)
+    const people = fn.indexOf('.from(schema.contacts)')
+    const peopleLock = fn.indexOf(".for('update')", people)
+    expect(people).toBeGreaterThan(-1)
+    expect(fn.slice(people, peopleLock)).toContain('.orderBy(asc(schema.contacts.id))')
+    // The people, then the company, inside the one transaction.
+    expect(fn.indexOf('inOne<')).toBeLessThan(people)
+    const firstCall = fn.indexOf('await peopleOf()')
+    const company = fn.indexOf('.from(schema.companies)')
+    expect(firstCall).toBeGreaterThan(-1)
+    expect(firstCall).toBeLessThan(company)
+    let at = fn.indexOf(".for('update')", company)
+    expect(at).toBeGreaterThan(company)
+    expect(fn.indexOf('await peopleOf()', firstCall + 1)).toBeGreaterThan(at)
+    // companyDelete's order, then every message, call and consent — each
+    // whatever its state, in id order.
+    for (const table of ['quotes', 'proposals', 'meetings', 'tasks', 'deals', 'touches', 'calls', 'consents']) {
+      const from = fn.indexOf(`.from(schema.${table})`, at)
+      expect(from, table).toBeGreaterThan(at)
+      const lock = fn.indexOf(".for('update')", from)
+      expect(lock, table).toBeGreaterThan(from)
+      expect(fn.slice(from, lock), table).toContain(`.orderBy(asc(schema.${table}.id))`)
+      expect(fn.slice(from, lock), table).not.toMatch(/\.(status|stage|outcome|doneAt|granted)\b/)
+      at = lock
+    }
+    // Nothing is written before the last lock; the "no"s go on the list
+    // before anything is deleted; the in-flight refusal is read under the lock.
+    const firstWrite = fn.search(/\.(delete|update|insert)\(|addSuppression\(/)
+    expect(firstWrite).toBeGreaterThan(at)
+    expect(fn.indexOf('addSuppression(tx')).toBeGreaterThan(at)
+    expect(fn.indexOf('addSuppression(tx')).toBeLessThan(fn.indexOf('.delete('))
+    // What an email that went needs for its opt-out (0032) is kept after the last lock and before any delete.
+    expect(fn.indexOf('keepWhatAnOptOutNeeds(tx')).toBeGreaterThan(at)
+    expect(fn.indexOf('keepWhatAnOptOutNeeds(tx')).toBeLessThan(fn.indexOf('.delete('))
+    expect(fn.indexOf("refuse('in_flight'")).toBeGreaterThan(fn.indexOf('.from(schema.touches)'))
+    // The audit row is in the same transaction, and never caught.
+    expect(fn).toContain('appendAudit(tx,')
+    expect(fn).not.toContain('.catch(')
   })
 
   it('every delete locks what it removes before it writes anything, and a campaign’s locks no person', () => {

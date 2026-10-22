@@ -85,15 +85,35 @@ function itemsProblem(items: readonly QuoteItem[]): string | null {
   return null
 }
 
-/** The next number in this org's run for the year, under a lock so two quotes never share one. */
+/**
+ * The next number in this org's run for the year, under a lock so two quotes
+ * never share one — and never one a quote ever had. The highest is read from
+ * the quotes on file AND from every `quote.created` audit row, which this
+ * file writes in the same transaction as the quote and which nothing deletes:
+ * counted from the table alone, a deleted draft's number went to the next
+ * quote raised, and "Delete everywhere" (2026-10-22), which takes a
+ * company's sent and accepted quotes, handed numbers buyers already hold —
+ * on GST documents — to new offers (review, 2026-10-22).
+ */
 async function nextNumber(tx: AgencyDb, orgId: string, now: Date): Promise<string> {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('quote.number'), hashtext(${orgId}))`)
   const year = now.getUTCFullYear()
+  const prefix = `Q-${year}-%`
   const rows = await tx
     .select({ number: schema.quotes.number })
     .from(schema.quotes)
-    .where(and(eq(schema.quotes.orgId, orgId), sql`${schema.quotes.number} LIKE ${`Q-${year}-%`}`))
-  const top = rows.reduce((m, r) => Math.max(m, quoteSequence(r.number, year) ?? 0), 0)
+    .where(and(eq(schema.quotes.orgId, orgId), sql`${schema.quotes.number} LIKE ${prefix}`))
+  const raised = await tx
+    .select({ number: sql<string | null>`${schema.auditLog.detail}->>'number'` })
+    .from(schema.auditLog)
+    .where(
+      and(
+        eq(schema.auditLog.orgId, orgId),
+        eq(schema.auditLog.action, 'quote.created'),
+        sql`${schema.auditLog.detail}->>'number' LIKE ${prefix}`,
+      ),
+    )
+  const top = [...rows, ...raised].reduce((m, r) => Math.max(m, (r.number ? quoteSequence(r.number, year) : null) ?? 0), 0)
   return quoteNumber(year, top + 1)
 }
 

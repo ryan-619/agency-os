@@ -8,8 +8,10 @@ import {
 import { toast } from '../toast/toast'
 
 /**
- * "Delete company…" at the foot of a company's page (2026-10-15) — owners
- * only, as the route is. Closed until asked for; open, it says what goes
+ * The careful delete at the foot of a company's page (2026-10-15) — owners
+ * only, as the route is — beside "Delete everywhere" (2026-10-22), for
+ * anyone who wants a company kept the moment anything outside depended on
+ * it. Closed until asked for; open, it says what goes
  * with the company and what keeps one on the record BEFORE the button, and
  * will not send until the domain — a no-website business's name — is typed
  * back, the check the route makes too (`companyConfirmMatches`).
@@ -36,7 +38,7 @@ export function DeleteCompany({
 
   if (!open) {
     return (
-      <div style={{ marginTop: 28 }}>
+      <div style={{ marginTop: 10 }}>
         <button
           type="button"
           className="linkish"
@@ -44,7 +46,7 @@ export function DeleteCompany({
           onClick={() => setOpen(true)}
         >
           <Trash2 aria-hidden="true" style={{ width: 12, height: 12, verticalAlign: '-1px', marginRight: 4 }} />
-          Delete company…
+          Or delete it only if nothing ever went to it or came from it…
         </button>
       </div>
     )

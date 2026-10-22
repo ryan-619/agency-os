@@ -145,6 +145,9 @@ export async function POST(
       // A message whose person was erased: the erasure already kept this
       // address on the list, so the click is honoured and nothing is raised.
       erased: outcome.erased,
+      // A message deleted everywhere with its company (0032): its kept record named the address,
+      // or (with `erased`) an erasure before the purge had already put it on the list.
+      deletedEverywhere: outcome.deletedEverywhere === true,
     })
     return page(200, 'Unsubscribed', COPY.done)
   }

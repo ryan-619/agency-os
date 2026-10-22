@@ -123,6 +123,9 @@ export const ERASURE_NOT_INCLUDED: readonly string[] = Object.freeze([
     'a teammate typed (pausing a person, lifting a refusal), and the suppression list’s own history — a row saying an ' +
     'address, number or profile was added to or removed from the list carries that value, and is kept after an erasure ' +
     'for the same reason the suppression is. Those suppression rows are in this record, under suppressionAudit.',
+  'Emails to them filed under a company since deleted everywhere. For ninety days from that delete, the address each ' +
+    'went to and its message id are kept so that an unsubscribe from it is still recorded, and then forgotten. They are ' +
+    'not in this record, and an erasure does not remove them.',
   'Call recordings stored at the carrier. Only a link to them is kept here, and it is included on each call.',
   'Company-level notes, deals and proposals, which are about the company rather than about this person.',
 ])

@@ -202,7 +202,7 @@ export const SUPPRESSION_SOURCE_WORDS: Readonly<Record<SuppressionSource, Source
   reply: { tag: 'reply', explain: 'a reply asked to stop' },
   voice: { tag: 'voice', explain: 'a caller asked to stop, on a call' },
   unsubscribe: { tag: 'unsubscribe', explain: 'the one-click unsubscribe link' },
-  erasure: { tag: 'erasure', explain: 'kept when the contact was erased' },
+  erasure: { tag: 'erasure', explain: 'kept when the contact was erased, or deleted everywhere with their company' },
 }
 export const UNRECORDED_SOURCE: SourceWords = { tag: 'unrecorded', explain: 'recorded before sources were tracked' }
 
@@ -655,6 +655,10 @@ const SENTENCES: Readonly<Record<string, Template>> = {
   'contact.unsubscribed': (c) => {
     const addresses = num(c.d, 'addresses')
     const cancelled = num(c.d, 'cancelledQueued')
+    // 0032: a click on a message deleted everywhere with its company — the address it went to, kept for this.
+    if (flag(c.d, 'deletedEverywhere')) {
+      return 'recorded a one-click unsubscribe from an email to a company since deleted everywhere; the address it went to is on the suppression list'
+    }
     return `recorded a one-click unsubscribe from a contact at ${c.co}${tail([
       addresses !== null && addresses > 0 && `${plural(addresses, 'address', 'addresses')} on the suppression list`,
       flag(c.d, 'paused') && 'paused them in every campaign',
@@ -749,8 +753,13 @@ const SENTENCES: Readonly<Record<string, Template>> = {
     const source = has(c.d, 'hadSource') ? ` (source: ${suppressionSource(word(c.d, 'hadSource')).tag})` : ''
     return `removed ${own(SUPPRESSION_KIND, word(c.d, 'kind')) ?? 'a value'} from the suppression list${source}; it may be contacted again`
   },
-  'unsubscribe.not_recorded': () =>
-    'could not record a one-click unsubscribe — the address is NOT on the suppression list; follow up by hand',
+  'unsubscribe.not_recorded': (c) =>
+    word(c.d, 'why') === 'message_deleted'
+      ? // 0032: deleted everywhere with its company, and what it kept pruned since — the address is not on file.
+        'could not record a one-click unsubscribe from an email to a company deleted everywhere — the address it went to ' +
+        'is no longer on file, and it is NOT on the suppression list; find it by the message’s Message-ID (its “sent” ' +
+        'line here) in the mailbox’s sent mail or the provider’s log, and record it by hand'
+      : 'could not record a one-click unsubscribe — the address is NOT on the suppression list; follow up by hand',
   'reply.handled': (c) => `marked a reply from a contact at ${c.co} handled`,
   'reply.reclassified': (c) => {
     const from = word(c.d, 'from')
@@ -796,6 +805,41 @@ const SENTENCES: Readonly<Record<string, Template>> = {
     // it is named by its name.
     const domain = text(c.d, 'domain', 120)
     const named = (domain && !/\.nosite\.invalid$/i.test(domain) ? domain : null) ?? text(c.d, 'name', 80) ?? domain
+    // Delete everywhere (2026-10-22): the company, its people and every row
+    // about them went, whatever went or came; the suppression list (only ever
+    // added to) and this log stayed.
+    if (flag(c.d, 'purged')) {
+      const keptNos = n('suppressionsKept')
+      const added = n('suppressionsWritten')
+      return `deleted ${named ? quoted(named) : 'a company'} everywhere — it, its people and every record about them${tail([
+        n('contacts') > 0 && plural(n('contacts'), 'contact'),
+        n('messages') > 0 && `${plural(n('messages'), 'message')}${n('replies') > 0 ? ` (${n('replies')} of them replies)` : ''}`,
+        n('calls') > 0 && plural(n('calls'), 'call'),
+        n('deals') > 0 && plural(n('deals'), 'deal'),
+        n('quotes') > 0 && plural(n('quotes'), 'quote'),
+        n('proposals') > 0 && plural(n('proposals'), 'proposal'),
+        n('meetings') > 0 && plural(n('meetings'), 'meeting'),
+        n('tasks') > 0 && plural(n('tasks'), 'task'),
+        n('notes') > 0 && plural(n('notes'), 'note'),
+        n('scans') > 0 && plural(n('scans'), 'scan'),
+        n('research') > 0 && plural(n('research'), 'research claim'),
+        n('links') > 0 && plural(n('links'), 'link'),
+      ])}. What stayed: ${
+        keptNos > 0
+          ? `the suppression list, holding ${plural(keptNos, 'opt-out')} of theirs${added > 0 ? ` (${added} added now)` : ''}`
+          : 'the suppression list, untouched'
+      }${
+        // A "no" with no address or number of theirs on file (review, 2026-10-22): nothing to keep it by.
+        n('noKeyNos') > 0
+          ? ` (${n('noKeyNos')} “no”${n('noKeyNos') === 1 ? '' : 's'} had no address or number of theirs on file to keep)`
+          : ''
+      }${
+        // 0032: what an email that went needs for its opt-out to be recorded, for a while.
+        n('messagesKept') > 0
+          ? `, where ${plural(n('messagesKept'), 'email')} that went ${n('messagesKept') === 1 ? 'was' : 'were'} sent, so an unsubscribe or a stop from ${n('messagesKept') === 1 ? 'it' : 'them'} is still recorded`
+          : ''
+      }, and this log; it is not filed again automatically`
+    }
     return `deleted ${named ? quoted(named) : 'a company'} and what was filed under it${tail([
       n('contacts') > 0 && plural(n('contacts'), 'contact'),
       n('drafts') > 0 && `${plural(n('drafts'), 'draft')} that never went`,
@@ -833,6 +877,12 @@ const SENTENCES: Readonly<Record<string, Template>> = {
   },
   'icp.deleted': (c) => `deleted ${theNamed(c.d, 'ICP profile', 'label')}, which had scored nothing`,
   // --- Google's coordinates kept thirty days (2026-10-09) ---------------------
+  // 0032: what Delete everywhere kept of an email that went, pruned once its time is up.
+  'purged_messages.pruned': (c) => {
+    const n = num(c.d, 'messages') ?? 0
+    const days = num(c.d, 'olderThanDays') ?? 90
+    return `forgot where ${plural(n, 'email')} of companies deleted everywhere more than ${days} days ago ${n === 1 ? 'was' : 'were'} sent; an unsubscribe from one now has to be recorded by hand`
+  },
   'listing.coordinates_pruned': (c) => {
     const n = num(c.d, 'companies') ?? 0
     const days = num(c.d, 'olderThanDays') ?? 30

@@ -55,8 +55,9 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
 
 /**
  * Delete a draft quote (2026-10-15) — `deals:write`, as editing one is. A
- * sent quote is refused (409): it is withdrawn instead, and stays. The next
- * quote raised this year may take a deleted draft's number.
+ * sent quote is refused (409): it is withdrawn instead, and stays. A deleted
+ * draft's number is never raised again (`nextNumber` reads every number ever
+ * raised, from the audit log).
  */
 export async function DELETE(_request: Request, { params }: { params: Promise<{ id: string }> }): Promise<NextResponse> {
   const who = await principalFor('deals:write')

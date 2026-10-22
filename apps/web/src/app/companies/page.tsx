@@ -11,7 +11,7 @@ import { getDb } from '@/lib/db'
 import { listCompaniesForOrg, icpForOrg } from '@/lib/queries'
 import { Building, SearchX } from 'lucide-react'
 import { EmptyState } from '@/components/empty-state'
-import { BulkCheck, BulkSelectAll, BulkSelection } from '@/components/delete/bulk'
+import { PurgeCheck, PurgeRowButton, PurgeSelectAll, PurgeSelection } from '@/components/delete/purge-bulk'
 
 export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'
@@ -92,7 +92,8 @@ export default async function Companies({
   const filtered = shown.length !== all.length
   const qs = companyQueryString(query)
   // What the chat agent filed (`companies.source`), to find and clear what it
-  // filed before 0029 (2026-10-15). An owner may delete several at once.
+  // filed before 0029 (2026-10-15). An owner may delete any of them — or every
+  // company the filter matches — everywhere (2026-10-22).
   const byAssistant = all.filter((r) => r.source === 'agent').length
   const canDelete = can(principal, 'users:write')
   /** How a row is named in a delete's answer: a no-website business by its name, never its placeholder. */
@@ -194,33 +195,34 @@ export default async function Companies({
           <strong>Filed by the assistant.</strong> Until 13 October it could file a business nobody had shown it — a
           guessed domain, a café under a dead business.site address — so check one before relying on it.{' '}
           {canDelete
-            ? 'Choose the ones to remove and press Delete selected: a company anything went to or came from is kept, and the answer says why.'
-            : 'An owner can delete the ones to remove; a company anything went to or came from is kept.'}
+            ? 'Choose the ones to remove — or Select all — and press Delete everywhere: each goes with its people and every record about them, and anybody there who said no is kept on the suppression list.'
+            : 'An owner can delete the ones to remove.'}
         </div>
       ) : null}
 
+      {/* Every match is a row: /companies is not paged, so "Select all N" is every company the filter matches. */}
       {shown.length > 0 ? (
-      <BulkSelection
-        kind="companies"
+      <PurgeSelection
         enabled={canDelete}
-        items={shown.map((r) => ({ id: r.companyId, label: rowLabel(r) }))}
+        items={shown.map((r) => ({ id: r.companyId, label: rowLabel(r), noWebsite: isNoSiteDomain(r.domain) }))}
       >
       <table>
         <thead>
           <tr>
-            {canDelete ? <th style={{ width: 28 }}><BulkSelectAll /></th> : null}
+            {canDelete ? <th style={{ width: 28 }}><PurgeSelectAll /></th> : null}
             <SortHeader query={query} sort="name" label="Company" />
             <SortHeader query={query} sort="domain" label="Domain" />
             <SortHeader query={query} sort="score" label="Score" right />
             <th>Tier</th>
             <SortHeader query={query} sort="lastScanAt" label="Last scan" />
             <th>Open deal</th>
+            {canDelete ? <th><span className="sr-only">Delete</span></th> : null}
           </tr>
         </thead>
         <tbody>
           {shown.map((r) => (
             <tr key={r.companyId}>
-              {canDelete ? <td><BulkCheck id={r.companyId} label={rowLabel(r)} /></td> : null}
+              {canDelete ? <td><PurgeCheck id={r.companyId} label={rowLabel(r)} /></td> : null}
               <td><a href={`/companies/${encodeURIComponent(r.domain)}`}>{r.name ?? r.domain}</a></td>
               {/* A business with no website keeps a placeholder (0022); say so, not the placeholder. */}
               <td className={isNoSiteDomain(r.domain) ? 'muted' : 'mono'}>{isNoSiteDomain(r.domain) ? 'no website' : r.domain}</td>
@@ -246,11 +248,12 @@ export default async function Companies({
               <td>
                 {r.openDealStage ? <span className="tag" style={{ marginLeft: 0 }}>{r.openDealStage}</span> : <span className="muted">—</span>}
               </td>
+              {canDelete ? <td style={{ whiteSpace: 'nowrap' }}><PurgeRowButton id={r.companyId} label={rowLabel(r)} /></td> : null}
             </tr>
           ))}
         </tbody>
       </table>
-      </BulkSelection>
+      </PurgeSelection>
       ) : null}
 
       {all.length === 0 ? (

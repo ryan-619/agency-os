@@ -1,6 +1,6 @@
 import { and, eq } from 'drizzle-orm'
 import { companyDelete, schema, type AgencyDb } from '@agency/db/queries'
-import { companyConfirmMatches, companyConfirmWord, type DeleteKind } from './delete-view'
+import { NOT_REACHED_CODE, companyConfirmMatches, companyConfirmWord, type DeleteKind } from './delete-view'
 
 /**
  * Every delete route's answer, everything but the session and the id
@@ -146,23 +146,34 @@ export function parseBulkDelete(
   return { ok: true, ids }
 }
 
+/** A row a bulk request did not start before its time ran out: untouched, and sent again by the page. */
+export const NOT_REACHED_SENTENCE = 'Not reached in this request — it is still there, and is sent again.'
+
 /**
- * `POST /api/<kind>s/delete`: each id through its writer, one transaction
- * each and one after another — never in parallel, because a company's
- * writer locks its people and two of them at once would race for nothing.
- * A fault on one row is that row's answer; the rest are still asked. The
- * log carries the count of faults and their class, once.
+ * `POST /api/<kind>s/delete` and `POST /api/companies/purge`: each id
+ * through its writer, one transaction each and one after another — never in
+ * parallel, because a company's writer locks its people and two of them at
+ * once would race for nothing. A fault on one row is that row's answer; the
+ * rest are still asked. The log carries the count of faults and their
+ * class, once. With `outOfTime`, a row is not STARTED once it says so: it is
+ * answered `not_reached`, untouched, and the page sends it again — the one
+ * in hand always finishes in its own transaction.
  */
 export async function bulkDeleteAnswer(
   kind: DeleteKind,
   ids: readonly string[],
   run: (id: string) => Promise<DeleteOutcome>,
   log: DeleteLog,
+  opts: { readonly outOfTime?: () => boolean } = {},
 ): Promise<WireAnswer> {
   const results: Record<string, unknown>[] = []
   let faults = 0
   let lastFault = ''
   for (const id of ids) {
+    if (opts.outOfTime?.()) {
+      results.push({ id, ok: false, code: NOT_REACHED_CODE, message: NOT_REACHED_SENTENCE })
+      continue
+    }
     try {
       const r = await run(id)
       results.push(r.ok ? { id, ok: true } : { id, ok: false, code: r.code, message: r.message })

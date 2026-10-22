@@ -222,6 +222,8 @@ describe('a contact’s record and their erasure', () => {
       expect(r.notIncluded.join(' ')).toMatch(/Audit log/)
       // Review, 2026-10-16: a teammate's memory may name the person (0030), and the list said nothing of them.
       expect(r.notIncluded.join(' ')).toMatch(/saved memories[\s\S]*may name this person[\s\S]*Settings → Assistant/)
+      // 0032: what Delete everywhere keeps of an email that went is neither in the record nor erased — and says so.
+      expect(r.notIncluded.join(' ')).toMatch(/deleted everywhere[\s\S]*ninety days[\s\S]*an erasure does not remove them/)
       // The erase dialog says the same, beside it.
       const dialog = readFileSync(fileURLToPath(new URL('../../../apps/web/src/components/contacts/ledger.tsx', import.meta.url)), 'utf8')
       expect(dialog).toMatch(/Not scrubbed: chat transcripts and the assistant’s saved memories, which may name them/)

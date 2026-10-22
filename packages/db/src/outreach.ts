@@ -52,6 +52,10 @@ import { appendAudit } from './approvals.js'
 import { addSuppression } from './campaigns.js'
 // Review round 5: a raced duplicate delivery is not an opt-out lost.
 import { isUniqueViolation } from './pg-errors.js'
+// 0032: a worker started a migration ahead of its schema reads "nothing kept".
+import { isUndefinedTable } from './pg-errors.js'
+// 0032: a suppression a reply to a deleted message writes is audited as any is.
+import { auditSuppressionAdded } from './audit.js'
 import { advanceDeal } from './deals.js'
 // Review round 10, [2]: whether a pause is one Resume refuses until a shared
 // number's unrecorded STOP is recorded — the gate's own answer, asked here
@@ -3558,7 +3562,11 @@ const DSN_ACTIONS = new Set(['failed', 'delayed', 'delivered', 'relayed', 'expan
  *     one contact across every org. A mailbox that serves two orgs and gets a
  *     reply from an address both have on file cannot tell which conversation
  *     it belongs to, and guessing files somebody's reply under the wrong
- *     agency. It is logged and dropped instead.
+ *     agency. It is logged and dropped instead. When the References name a
+ *     message "Delete everywhere" removed (0032), they name the org that sent
+ *     it, and the address is matched in that org only; with nobody there to
+ *     file it under, a reply asking to stop still suppresses its sender
+ *     there (`replyToDeletedMessage`).
  *
  * Returns what happened so the caller can log it. Never throws on a message
  * it cannot place: an IMAP listener that crashed on one odd email would stop
@@ -3699,14 +3707,25 @@ export async function handleInboundEmail(
     }
   }
 
-  // 3. By the address, only when it is unambiguous.
+  // 3. By a message "Delete everywhere" removed (0032). Its References name
+  //    the org that sent it, and that outranks the address as step 2 does:
+  //    the address rule below is then asked in that org only. Asked after
+  //    the address, a From that one contact in ANOTHER org held filed the
+  //    reply there — paused them, moved their deal, suppressed it there —
+  //    while the org that was asked to stop recorded nothing (review,
+  //    2026-10-22).
+  const deletedIn = await orgOfDeletedMessage(db, refs)
+
+  // 4. By the address, only when it is unambiguous.
   const contacts = await db
     .select({ id: schema.contacts.id, orgId: schema.contacts.orgId })
     .from(schema.contacts)
-    .where(sql`lower(${schema.contacts.email}) = ${from}`)
+    .where(and(sql`lower(${schema.contacts.email}) = ${from}`, deletedIn ? eq(schema.contacts.orgId, deletedIn) : undefined))
     .limit(2)
-  if (contacts.length === 0) return { matched: 'none', why: 'no contact has this address' }
-  if (contacts.length > 1) {
+  if (contacts.length !== 1) {
+    // Nobody to file it under, but a "stop" in it is still the opt-out.
+    if (deletedIn) return replyToDeletedMessage(db, { orgId: deletedIn, from, text: mail.text, now: mail.now ?? new Date() })
+    if (contacts.length === 0) return { matched: 'none', why: 'no contact has this address' }
     return { matched: 'none', why: 'this address belongs to contacts in more than one org, and nothing says which' }
   }
   const only = contacts[0]!
@@ -3728,6 +3747,60 @@ export async function handleInboundEmail(
     touchId: r.touchId, paused: r.paused, suppressed: r.suppressed, replyKind: r.replyKind,
     duplicate: false, companyId: r.companyId, companyDomain: r.companyDomain,
     optOutNotRecorded: r.optOutNotRecorded, fromIsContact: r.fromIsContact,
+  }
+}
+
+/**
+ * The org that sent a message "Delete everywhere" removed (0032,
+ * `purged_messages`) which one of these References names, or null — also on
+ * a database a migration behind this code, which has no such table and so
+ * keeps nothing.
+ */
+async function orgOfDeletedMessage(db: AgencyDb, refs: readonly string[]): Promise<string | null> {
+  if (refs.length === 0) return null
+  try {
+    const [kept] = await db
+      .select({ orgId: schema.purgedMessages.orgId })
+      .from(schema.purgedMessages)
+      .where(and(isNotNull(schema.purgedMessages.providerId), inArray(schema.purgedMessages.providerId, [...refs])))
+      .limit(1)
+    return kept?.orgId ?? null
+  } catch (err) {
+    if (isUndefinedTable(err)) return null
+    throw err
+  }
+}
+
+/**
+ * A reply whose References name a message "Delete everywhere" removed (0032),
+ * from an address no single contact in the org that sent it holds. Nothing is
+ * filed: the company and its people are gone, and a contact of another org
+ * at the same address is somebody else's conversation. But a reply that asks
+ * to stop — the same narrow reader `recordInboundReply` suppresses on — puts
+ * its From on the suppression list in the org that sent the message, source
+ * `reply`, audited as every suppression is: the "please stop" to an email
+ * already sent is the one write a stranger must always be able to make
+ * (review, 2026-10-22: it was dropped as a stranger's mail). Any other reply
+ * is answered `none` with why, and nothing is written. A suppression that
+ * cannot be written throws, so the provider (or the IMAP drain) retries.
+ */
+async function replyToDeletedMessage(
+  db: AgencyDb,
+  args: { readonly orgId: string; readonly from: string; readonly text: string | null; readonly now: Date },
+): Promise<InboundOutcome> {
+  if (!looksLikeOptOut(args.text)) {
+    return { matched: 'none', why: 'a reply to a message deleted everywhere with its company; nothing is on file to file it under' }
+  }
+  const reason = `asked to stop in a reply to a message deleted everywhere, ${args.now.toISOString().slice(0, 10)}`
+  const r = await addSuppression(db, { orgId: args.orgId, kind: 'email', value: args.from, reason, source: 'reply' })
+  if (!r.ok) throw new Error('a reply to a message deleted everywhere asked to stop, and its sender could not be suppressed')
+  await appendAudit(
+    db,
+    auditSuppressionAdded({ orgId: args.orgId, actor: 'system', alreadyPresent: r.alreadyPresent, kind: 'email', value: r.value, reason }),
+  ).catch(() => {})
+  return {
+    matched: 'none',
+    why: 'a reply to a message deleted everywhere asked to stop; its sender is on the suppression list',
   }
 }
 

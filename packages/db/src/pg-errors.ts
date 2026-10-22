@@ -86,6 +86,15 @@ export function isReferencedRowRefusal(err: unknown, constraintName?: string): b
 }
 
 /**
+ * 42P01: the statement named a table this database does not have — a
+ * process running code a migration ahead of its schema. Read only where a
+ * missing table may stand for "nothing kept there", never to hide a write.
+ */
+export function isUndefinedTable(err: unknown): boolean {
+  return findByCode(err, '42P01') !== null
+}
+
+/**
  * 23514: a CHECK refused the row. With a name, only THAT check counts — a
  * caller catching `tasks_kind_known` must not also swallow
  * `tasks_title_is_not_blank` and report the wrong reason to a person.

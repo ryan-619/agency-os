@@ -45,6 +45,23 @@
  * loud: "certain" is the bar, because a quiet "done" over a row that is not
  * there is the one failure this module exists to prevent.
  *
+ * ## A message deleted everywhere (0032)
+ *
+ * "Delete everywhere" (`companyPurge`) removes the message's row, and keeps
+ * in `purged_messages` exactly what its opt-out needs: its id, the address
+ * it went to, and the org. A click on such a message's link suppresses that
+ * address, source `unsubscribe`, and is answered done — the link in an email
+ * already sent keeps working (review, 2026-10-22: it answered "This link is
+ * not valid." and recorded nothing). That record is pruned
+ * `PURGED_MESSAGE_KEEP_DAYS` after the delete; a click after that, on a
+ * message whose `send.sent` audit row still names it, is the loud path
+ * (`message_deleted`): somebody asked, and a person finds the address from
+ * the message's Message-ID in the mailbox or the provider's log. A message
+ * whose person was ERASED before the purge has no kept record (the erasure
+ * blanked its recipient) and needs none: as on the live row, the erasure's
+ * own suppression answers the click done while it is still on the list. Only
+ * a token whose message nothing on file names at all is "not valid".
+ *
  * ## A failure pauses them with the failure as the reason
  *
  * On the loud path the pause OVERWRITES an earlier reason. `pauseContact`
@@ -60,6 +77,7 @@ import type { AgencyDb } from './repository.js'
 import { appendAudit } from './approvals.js'
 import { addSuppression } from './campaigns.js'
 import { pauseContact, pauseContactOverriding, type InboundLog } from './outreach.js'
+import { isUndefinedTable } from './pg-errors.js'
 
 const TOUCH_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const MAC_HEX = /^[0-9a-f]{64}$/
@@ -103,7 +121,74 @@ export async function unsubscribeOrgName(db: AgencyDb, touchId: string): Promise
     .innerJoin(schema.orgs, eq(schema.orgs.id, schema.touches.orgId))
     .where(and(eq(schema.touches.id, touchId), eq(schema.touches.direction, 'out'), eq(schema.touches.channel, 'email')))
     .limit(1)
-  return rows[0]?.name ?? null
+  if (rows[0]) return rows[0].name
+  // A message deleted everywhere (0032): its kept record, or — once that is
+  // pruned — the audit row that says it went, or the erasure that kept its
+  // recipient on the list before the purge. Either way the click below is
+  // recorded, done or loud, never "not valid".
+  const orgId =
+    (await purgedMessage(db, touchId))?.orgId ?? (await orgThatSent(db, touchId)) ?? (await orgThatErased(db, touchId))
+  if (!orgId) return null
+  const [org] = await db.select({ name: schema.orgs.name }).from(schema.orgs).where(eq(schema.orgs.id, orgId)).limit(1)
+  return org?.name ?? null
+}
+
+/**
+ * What Delete everywhere kept of a message that went (0032), or nothing —
+ * including on a database a migration behind this code, or one 0032 was
+ * reverted on, which has no such table: the callers then go on to the
+ * message's `send.sent` row, and a click on it is loud rather than a fault
+ * that names no org.
+ */
+async function purgedMessage(db: AgencyDb, touchId: string): Promise<{ orgId: string; recipient: string } | undefined> {
+  try {
+    const [row] = await db
+      .select({ orgId: schema.purgedMessages.orgId, recipient: schema.purgedMessages.recipient })
+      .from(schema.purgedMessages)
+      .where(eq(schema.purgedMessages.touchId, touchId))
+      .limit(1)
+    return row
+  } catch (err) {
+    if (isUndefinedTable(err)) return undefined
+    throw err
+  }
+}
+
+/**
+ * The org whose `contact.erased` row names this message among those whose
+ * recipient it kept on the suppression list. An erasure blanks the message's
+ * recipient, so "Delete everywhere" keeps nothing of it (0032), and a message
+ * that may have gone without a `send.sent` row (a stuck send's `failed`) is
+ * known after the purge only by this. Append-only, so it outlives the row.
+ */
+async function orgThatErased(db: AgencyDb, touchId: string): Promise<string | null> {
+  const [row] = await db
+    .select({ orgId: schema.auditLog.orgId })
+    .from(schema.auditLog)
+    .where(
+      and(
+        eq(schema.auditLog.action, 'contact.erased'),
+        sql`${schema.auditLog.detail}->'suppressedRecipients'->>${touchId} IS NOT NULL`,
+      ),
+    )
+    .limit(1)
+  return row?.orgId ?? null
+}
+
+/** The org whose `send.sent` audit row names this message — append-only, so it outlives the row. */
+async function orgThatSent(db: AgencyDb, touchId: string): Promise<string | null> {
+  const [row] = await db
+    .select({ orgId: schema.auditLog.orgId })
+    .from(schema.auditLog)
+    .where(
+      and(
+        eq(schema.auditLog.subjectType, 'touch'),
+        eq(schema.auditLog.subjectId, touchId),
+        eq(schema.auditLog.action, 'send.sent'),
+      ),
+    )
+    .limit(1)
+  return row?.orgId ?? null
 }
 
 export type UnsubscribeOutcome =
@@ -123,6 +208,12 @@ export type UnsubscribeOutcome =
        * on the list, and that row is still there — nothing was written now.
        */
       readonly erased: boolean
+      /**
+       * True when the message was deleted everywhere with its company (0032):
+       * its kept record named the address that was suppressed — or, with
+       * `erased`, an erasure before the purge had already kept it on the list.
+       */
+      readonly deletedEverywhere?: boolean
     }
   | { readonly ok: false; readonly reason: 'not_found'; readonly message: string }
   | {
@@ -203,10 +294,14 @@ export async function recordUnsubscribe(
     return { ok: false, reason: 'not_recorded', message: NOT_RECORDED, why, touchId: args.touchId, orgId: null, contactId: null }
   }
 
+  // No row: the message may have been deleted everywhere with its company
+  // (0032) — its kept record names the address, or its audit row the org.
+  if (!touch) return recordPurgedUnsubscribe(db, { touchId: args.touchId, now, log })
+
   // A token only this deployment can mint named a row that is not an
   // outbound email: nothing was ever sent with a link for it. The same
   // answer as a bad token.
-  if (!touch || touch.direction !== 'out' || touch.channel !== 'email') {
+  if (touch.direction !== 'out' || touch.channel !== 'email') {
     return { ok: false, reason: 'not_found', message: 'This link is not valid.' }
   }
   const { orgId, contactId } = touch
@@ -325,6 +420,104 @@ export async function recordUnsubscribe(
   return {
     ok: true, touchId: args.touchId, orgId, contactId, alreadyPresent, addresses: results.length, paused, cancelled,
     erased: false,
+  }
+}
+
+/**
+ * A click on the link of a message "Delete everywhere" removed (0032).
+ *
+ * Its kept record names the address it went to: that address is suppressed,
+ * source `unsubscribe`, and the click is done — nobody is paused and nothing
+ * is cancelled, because nobody here is that message's contact any more, and
+ * the suppression is what the send path refuses on.
+ *
+ * With no kept record, the org comes from the message's `send.sent` row, or
+ * from the `contact.erased` row of an erasure that kept its recipient on the
+ * list (`orgThatErased`). A message erased BEFORE the purge has no kept
+ * record — the erasure blanked its recipient — and the erasure's own
+ * suppression row is what honoured it, exactly as on the live row: while that
+ * row is still there the click is done, `erased`, with nothing written
+ * (review, 2026-10-22: it was the loud path — a 500, the awaited alarm and an
+ * `unsubscribe.not_recorded` row /compliance counts for good — over an address
+ * already on the list). Otherwise — pruned, or an erasure's row an owner has
+ * removed since — the org is known and the address is not: the loud path,
+ * `message_deleted`. With neither row, nothing on file says this deployment
+ * ever sent it: "not valid", as before.
+ */
+async function recordPurgedUnsubscribe(
+  db: AgencyDb,
+  args: { readonly touchId: string; readonly now: Date; readonly log: InboundLog },
+): Promise<UnsubscribeOutcome> {
+  const { touchId, now, log } = args
+  let kept: { orgId: string; recipient: string } | undefined
+  let sentBy: string | null = null
+  try {
+    kept = await purgedMessage(db, touchId)
+    if (!kept) sentBy = (await orgThatSent(db, touchId)) ?? (await orgThatErased(db, touchId))
+  } catch (err) {
+    const why = errorName(err)
+    log.error('OPT-OUT NOT RECORDED — record it by hand', { path: 'unsubscribe', touchId, why })
+    return { ok: false, reason: 'not_recorded', message: NOT_RECORDED, why, touchId, orgId: null, contactId: null }
+  }
+
+  const loud = async (orgId: string, why: string): Promise<UnsubscribeOutcome> => {
+    await appendAudit(db, {
+      orgId,
+      actor: 'system',
+      action: 'unsubscribe.not_recorded',
+      subjectType: 'touch',
+      subjectId: touchId,
+      detail: { touchId, contactId: null, why, paused: false, cancelledQueued: 0 },
+    }).catch(() => {})
+    log.error('OPT-OUT NOT RECORDED — record it by hand', { path: 'unsubscribe', touchId, contactId: null, orgId, why })
+    return { ok: false, reason: 'not_recorded', message: NOT_RECORDED, why, touchId, orgId, contactId: null }
+  }
+
+  if (!kept) {
+    if (!sentBy) return { ok: false, reason: 'not_found', message: 'This link is not valid.' }
+    // Erased before it was deleted everywhere: the erasure kept its
+    // recipient on the list, and the click was already honoured.
+    let erased = false
+    try {
+      erased = await erasureKeptRecipient(db, sentBy, touchId)
+    } catch (err) {
+      // Not provable, so the loud path below.
+      log.error('unsubscribe could not read the erasure record', { touchId, orgId: sentBy, error: errorName(err) })
+    }
+    if (erased) {
+      return {
+        ok: true, touchId, orgId: sentBy, contactId: null, alreadyPresent: true, addresses: 1, paused: false, cancelled: 0,
+        erased: true, deletedEverywhere: true,
+      }
+    }
+    // Deleted everywhere, and its record pruned since (or the erasure's
+    // suppression removed): who asked is not on file, and a person finds it
+    // by the Message-ID the send.sent row carries.
+    return loud(sentBy, 'message_deleted')
+  }
+
+  const reason = `unsubscribed by one-click link, ${now.toISOString().slice(0, 10)}`
+  let r: Awaited<ReturnType<typeof addSuppression>>
+  try {
+    r = await addSuppression(db, { orgId: kept.orgId, kind: 'email', value: kept.recipient, reason, source: 'unsubscribe' })
+  } catch (err) {
+    return loud(kept.orgId, errorName(err))
+  }
+  if (!r.ok) return loud(kept.orgId, 'unparseable_address')
+  if (!r.alreadyPresent) {
+    await appendAudit(db, {
+      orgId: kept.orgId,
+      actor: 'system',
+      action: 'contact.unsubscribed',
+      subjectType: 'touch',
+      subjectId: touchId,
+      // §2.3: ids and counts. Never the address.
+      detail: { contactId: null, touchId, addresses: 1, paused: false, cancelledQueued: 0, deletedEverywhere: true },
+    }).catch(() => {})
+  }
+  return {
+    ok: true, touchId, orgId: kept.orgId, contactId: null, alreadyPresent: r.alreadyPresent, addresses: 1, paused: false,
+    cancelled: 0, erased: false, deletedEverywhere: true,
   }
 }
 

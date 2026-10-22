@@ -192,6 +192,8 @@ const WRITTEN: Readonly<Record<string, Record<string, unknown>>> = {
   'reply.suggestion_dismissed': { suggestionId: SUBJECT },
   'reply.suggestion_used': { suggestionId: SUBJECT, answerTouchId: SUBJECT },
   'listing.coordinates_pruned': { companies: 3, olderThanDays: 30 },
+  // 0032: what Delete everywhere kept of an email that went, pruned.
+  'purged_messages.pruned': { messages: 3, olderThanDays: 90 },
   'research.recorded': { companyId: SUBJECT, recorded: 3, skipped: 1, recordedBy: ORG_USER },
   'research.deleted': { companyId: SUBJECT, researchId: SUBJECT },
   // Delete (2026-10-15): ids, counts and kinds; a company's own domain, name
@@ -763,6 +765,36 @@ describe('sentenceFor', () => {
     // Its row keeps a no-website business's placeholder as a key (review, 2026-10-15) — named by its name.
     expect(say('company.deleted', { domain: 'yummy-bites-k3x9q1.nosite.invalid', name: 'Yummy Bites', placeId: null, contacts: 0 })).toBe(
       'deleted “Yummy Bites” and what was filed under it; it is not filed again automatically',
+    )
+    // Delete everywhere (2026-10-22): what went by count, and what stayed — never "nothing had gone".
+    const purged = {
+      purged: true, domain: 'carbonmaps.io', name: 'Carbon Maps', placeId: 'ChIJcarbon', contacts: 2, messages: 9, replies: 3,
+      calls: 1, consents: 2, notes: 2, tasks: 3, meetings: 1, proposals: 1, quotes: 1, links: 3, deals: 1, scans: 2, research: 1,
+      siteAudits: 1, suppressionsWritten: 2, suppressionsKept: 3,
+    }
+    expect(say('company.deleted', purged)).toBe(
+      'deleted “carbonmaps.io” everywhere — it, its people and every record about them: 2 contacts; 9 messages (3 of them ' +
+        'replies); 1 call; 1 deal; 1 quote; 1 proposal; 1 meeting; 3 tasks; 2 notes; 2 scans; 1 research claim; 3 links. ' +
+        'What stayed: the suppression list, holding 3 opt-outs of theirs (2 added now), and this log; it is not filed again ' +
+        'automatically',
+    )
+    expect(say('company.deleted', { purged: true, domain: null, name: null, placeId: null, contacts: 0, suppressionsKept: 0 })).toBe(
+      'deleted a company everywhere — it, its people and every record about them. What stayed: the suppression list, ' +
+        'untouched, and this log; it is not filed again automatically',
+    )
+    // A "no" with no key on file, and what emails that went keep for their opt-out (review, 2026-10-22; 0032).
+    expect(say('company.deleted', { ...purged, noKeyNos: 1, messagesKept: 4 })).toContain(
+      'holding 3 opt-outs of theirs (2 added now) (1 “no” had no address or number of theirs on file to keep), where 4 ' +
+        'emails that went were sent, so an unsubscribe or a stop from them is still recorded, and this log;',
+    )
+    expect(say('contact.unsubscribed', { contactId: null, touchId: SUBJECT, addresses: 1, paused: false, cancelledQueued: 0, deletedEverywhere: true })).toBe(
+      'recorded a one-click unsubscribe from an email to a company since deleted everywhere; the address it went to is on the suppression list',
+    )
+    expect(say('unsubscribe.not_recorded', { touchId: SUBJECT, contactId: null, why: 'message_deleted', paused: false, cancelledQueued: 0 })).toMatch(
+      /deleted everywhere — the address it went to is no longer on file, and it is NOT on the suppression list; find it by the message’s Message-ID/,
+    )
+    expect(say('purged_messages.pruned')).toBe(
+      'forgot where 3 emails of companies deleted everywhere more than 90 days ago were sent; an unsubscribe from one now has to be recorded by hand',
     )
     expect(say('deal.deleted')).toBe('deleted the meeting deal for rentman.io; its meetings, proposals and tasks stay')
     expect(say('meeting.deleted')).toBe(

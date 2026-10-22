@@ -25,8 +25,9 @@ import type { CompanySlotProps } from '@/components/company/slot'
 import { ContactsPanel } from '@/components/outreach/contacts'
 import { CompanyActions } from '@/components/pipeline/company-actions'
 import { DeleteCompany } from '@/components/company/delete-company'
+import { DeleteEverywhere } from '@/components/company/delete-everywhere'
 import { DeleteButton } from '@/components/delete/delete-button'
-import { CONFIRM_WORDS, mayDeleteMeeting, mayDeleteProposal } from '@/lib/delete-view'
+import { CONFIRM_WORDS, PURGE_KEEPS_SENT_DAYS, mayDeleteMeeting, mayDeleteProposal } from '@/lib/delete-view'
 import { When } from '@/components/when'
 import { getDb } from '@/lib/db'
 import { deliveryLine } from '@/lib/delivery-view'
@@ -475,9 +476,24 @@ export default async function CompanyDetail({ params }: { params: Promise<{ doma
         )}
       </section>
 
-      {/* An owner's, as the route is: a company and everything filed under it (2026-10-15). */}
+      {/* An owner's, as both routes are. Delete everywhere (2026-10-22): the company, its people and every
+          row about them, the suppression list and the audit log kept; the careful delete (2026-10-15) beside it. */}
       {can(principal, 'users:write') ? (
-        <DeleteCompany companyId={company.id} domain={company.domain} name={company.name} />
+        <section style={{ marginTop: 28 }} aria-label="Delete this company">
+          <p className="muted" style={{ margin: '0 0 8px', fontSize: 12.5 }}>
+            Delete everywhere removes this company, its people and every record about them — messages and replies,
+            calls, deals, quotes, proposals, meetings, tasks, notes, scans and research. What stays: the suppression
+            list, with every “no” here put on it first; for {PURGE_KEEPS_SENT_DAYS} days, the address each email that
+            already went was sent to, so an unsubscribe from it is still recorded; what chat threads, approval cards
+            and saved memories already say about it; and the audit log.
+          </p>
+          <DeleteEverywhere
+            companyId={company.id}
+            name={company.name ?? (isNoSiteDomain(company.domain) ? 'this business' : company.domain)}
+            noWebsite={isNoSiteDomain(company.domain)}
+          />
+          <DeleteCompany companyId={company.id} domain={company.domain} name={company.name} />
+        </section>
       ) : null}
     </Shell>
   )

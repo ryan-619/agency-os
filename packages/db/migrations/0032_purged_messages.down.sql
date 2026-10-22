@@ -1,0 +1,14 @@
+-- Reverting 0032 deletes what "Delete everywhere" kept of the emails it
+-- removed, and applying 0032 again does not bring any of it back. So the
+-- migrator refuses this revert while a record is kept (its DOWN_GUARDS,
+-- naming how many), unless `--forgets-purged-messages` is passed; the daily
+-- prune empties the table ninety days after the last delete everywhere.
+--
+-- Reverted anyway, an opt-out from one of those emails is recorded nowhere.
+-- Under code from before 0032 an unsubscribe click on one is answered "This
+-- link is not valid." and a reply to one that asks to stop is dropped as a
+-- stranger's mail — no suppression, no audit row, no alarm. Under 0032's code
+-- over this reverted schema, a click on one whose `send.sent` audit row names
+-- it is the loud path (unsubscribe.not_recorded, why message_deleted) with no
+-- address to suppress, and a reply is dropped as before 0032.
+DROP TABLE purged_messages;
