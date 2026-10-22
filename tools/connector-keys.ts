@@ -30,6 +30,7 @@ import {
   type AgencyDb,
 } from '@agency/db'
 import { TerminalStopped, openTerminal } from './terminal-prompt.js'
+import { DATABASE_GONE_HINT, NETWORK_HINT, faultFields } from '../apps/agent/src/log-fields.js'
 
 /** Open a provider's key page in the browser — a Mac only, best effort. */
 function openPage(url: string): void {
@@ -96,7 +97,16 @@ async function main(): Promise<number> {
     // A stop, or a question nobody answered in ten tries, has already said so.
     if (err instanceof TerminalStopped) return 130
     if (err instanceof ConnectorKeysNoAnswer) return 1
-    terminal.say(`Stopped on a fault (${err instanceof Error ? err.name : 'Error'}). What was done before it stays done.`)
+    // The class and the code, never the message (a driver's quotes the DSN).
+    // A plain `Error` said nothing on 2026-10-22, when the Mac was offline and
+    // the database's name did not resolve.
+    const fault = faultFields(err)
+    terminal.say(`Stopped on a fault (${fault.error}${fault.code ? ` ${fault.code}` : ''}). What was done before it stays done.`)
+    if (fault.hint === NETWORK_HINT) {
+      terminal.say('This Mac could not reach the database: check it is online (Wi-Fi, VPN), then run it again.')
+    } else if (fault.hint === DATABASE_GONE_HINT) {
+      terminal.say('The database closed the connection: run it again in a minute.')
+    }
     return 1
   } finally {
     terminal.close()
