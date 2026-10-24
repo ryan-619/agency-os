@@ -1,6 +1,8 @@
 'use client'
 
 import { useState } from 'react'
+import type { RecommendedField } from '@agency/db/queries'
+import { grantOffered, noGrantOffered } from '../../lib/helper-grants'
 import { toast } from '../toast/toast'
 
 /**
@@ -15,6 +17,11 @@ import { toast } from '../toast/toast'
  * The description is the field people get wrong, so the form says what it is
  * for: the MODEL reads it to decide when to delegate. A vague one produces a
  * subagent that is either never used or used for everything.
+ *
+ * Since 2026-10-23 chat hands a helper work at once, with no card, so this
+ * panel also offers the recommended versions of the four seeded helpers
+ * (`seed/agents.json`) to a database whose rows the seed never updates, and
+ * says when a helper's slug is one the worker now skips.
  */
 
 export interface AgentView {
@@ -26,16 +33,43 @@ export interface AgentView {
   readonly tools: readonly string[]
   readonly model: string | null
   readonly enabled: boolean
+  /** Its slug is one of the CLI's own agent types or its delegation tool: the worker never offers it. */
+  readonly reserved: boolean
+  /** How it differs from its recommended version; null when it is not one of the four, [] when it is that version. */
+  readonly recommendedDiff: readonly RecommendedField[] | null
+}
+
+/** One of the four recommended helpers this org has no row for. */
+export interface MissingRecommended {
+  readonly slug: string
+  readonly name: string
+  readonly enabled: boolean
+}
+
+const FIELD_WORDS: Readonly<Record<RecommendedField, string>> = {
+  description: 'description',
+  instructions: 'instructions',
+  tools: 'tools',
+  model: 'model',
+}
+
+/** "instructions and tools", "description, instructions, tools and model". */
+function fieldList(fields: readonly RecommendedField[]): string {
+  const words = fields.map((f) => FIELD_WORDS[f])
+  return words.length <= 1 ? words.join('') : `${words.slice(0, -1).join(', ')} and ${words[words.length - 1]}`
 }
 
 const MODELS = ['inherit', 'haiku', 'sonnet', 'opus', 'fable'] as const
 
 export function AgentsPanel({
   agents,
+  missingRecommended,
   availableTools,
   canWrite,
 }: {
   agents: readonly AgentView[]
+  /** The recommended helpers this org has no row for, offered with "Add the recommended helpers". */
+  readonly missingRecommended: readonly MissingRecommended[]
   /** Every tool name the agent could grant — the app's own plus every enabled connector's. */
   readonly availableTools: readonly string[]
   canWrite: boolean
@@ -51,8 +85,9 @@ export function AgentsPanel({
     try {
       const res = await run()
       if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string }
-        setErrors((e) => ({ ...e, [id]: body.error ?? 'That did not work.' }))
+        // The recommended routes answer `{ error: <code>, message }`; the older ones `{ error: <sentence> }`.
+        const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string }
+        setErrors((e) => ({ ...e, [id]: body.message ?? body.error ?? 'That did not work.' }))
         return
       }
       toast.afterReload(done)
@@ -91,30 +126,37 @@ export function AgentsPanel({
                   ) : (
                     <span className="tag">disabled</span>
                   )}
+                  {a.recommendedDiff !== null && a.recommendedDiff.length === 0 ? (
+                    <span className="tag">recommended version</span>
+                  ) : null}
                 </div>
                 {canWrite ? (
                   <div className="row-actions">
-                    <button type="button" onClick={() => setEditing(a.id)} disabled={busy === a.id}>
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy === a.id}
-                      onClick={() =>
-                        void act(
-                          a.id,
-                          () =>
-                            fetch(`/api/agents/${a.id}`, {
-                              method: 'PATCH',
-                              headers: { 'content-type': 'application/json' },
-                              body: JSON.stringify({ enabled: !a.enabled }),
-                            }),
-                          a.enabled ? `The ${a.slug} agent is disabled.` : `The ${a.slug} agent is enabled.`,
-                        )
-                      }
-                    >
-                      {a.enabled ? 'Disable' : 'Enable'}
-                    </button>
+                    {a.reserved ? null : (
+                      <button type="button" onClick={() => setEditing(a.id)} disabled={busy === a.id}>
+                        Edit
+                      </button>
+                    )}
+                    {a.reserved && !a.enabled ? null : (
+                      <button
+                        type="button"
+                        disabled={busy === a.id}
+                        onClick={() =>
+                          void act(
+                            a.id,
+                            () =>
+                              fetch(`/api/agents/${a.id}`, {
+                                method: 'PATCH',
+                                headers: { 'content-type': 'application/json' },
+                                body: JSON.stringify({ enabled: !a.enabled }),
+                              }),
+                            a.enabled ? `The ${a.slug} agent is disabled.` : `The ${a.slug} agent is enabled.`,
+                          )
+                        }
+                      >
+                        {a.enabled ? 'Disable' : 'Enable'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={busy === a.id}
@@ -129,25 +171,97 @@ export function AgentsPanel({
                 ) : null}
               </div>
 
+              {a.reserved ? (
+                <div className="err-line">
+                  “{a.slug}” is now the name of one of Claude Code&rsquo;s own agent types or of its
+                  delegation tool, so chat never offers this helper. Remove it and add it again under
+                  another slug.
+                </div>
+              ) : null}
+              {!a.reserved && a.enabled && noGrantOffered(a.tools, availableTools) ? (
+                <div className="err-line">
+                  None of the tools it is given is on offer now — a connector switched off or removed — so
+                  chat does not offer this helper. Edit it to give it another.
+                </div>
+              ) : null}
               <div className="muted" style={{ fontSize: 12.5 }}>{a.description}</div>
               <div style={{ fontSize: 12, marginTop: 6 }}>
                 {a.tools.length > 0 ? (
                   a.tools.map((t) => (
                     <code key={t} className="tag">
                       {t}
+                      {grantOffered(t, availableTools) ? null : ' (not on offer now)'}
                     </code>
                   ))
                 ) : (
                   <span className="muted">
-                    No tools listed, so it inherits every tool the main agent has.
+                    No tools listed, so it has every tool chat has — the agency&rsquo;s and every enabled
+                    connector&rsquo;s — except handing work on, which no helper can do.
                   </span>
                 )}
               </div>
+              {a.recommendedDiff !== null && a.recommendedDiff.length > 0 ? (
+                <div style={{ fontSize: 12.5, marginTop: 8 }}>
+                  <span className="muted">
+                    This is one of the recommended helpers, and its {fieldList(a.recommendedDiff)}{' '}
+                    {a.recommendedDiff.length === 1 ? 'differs' : 'differ'} from the recommended version.
+                  </span>
+                  {canWrite ? (
+                    <button
+                      type="button"
+                      style={{ marginLeft: 8 }}
+                      disabled={busy === a.id}
+                      onClick={() => {
+                        if (
+                          !window.confirm(
+                            `Replace the ${a.slug} helper's ${fieldList(a.recommendedDiff ?? [])} with the recommended version? ` +
+                              'Its name, and whether it is on, stay as they are. Any edits the team made to those fields are lost.',
+                          )
+                        ) {
+                          return
+                        }
+                        void act(
+                          a.id,
+                          () => fetch(`/api/agents/${a.id}/recommended`, { method: 'POST' }),
+                          `The ${a.slug} helper is now the recommended version.`,
+                        )
+                      }}
+                    >
+                      Update to the recommended version
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
               {errors[a.id] ? <div className="err-line">{errors[a.id]}</div> : null}
             </div>
           ),
         )}
       </div>
+
+      {canWrite && missingRecommended.length > 0 ? (
+        <div className="row-card" style={{ marginTop: 16 }}>
+          <div style={{ fontSize: 13 }}>
+            {missingRecommended.length === 1 ? 'One recommended helper is' : `${missingRecommended.length} recommended helpers are`}{' '}
+            not here: {missingRecommended.map((m) => `${m.name} (switched ${m.enabled ? 'on' : 'off'} when added)`).join(', ')}.
+          </div>
+          <div className="row-actions" style={{ marginTop: 8 }}>
+            <button
+              type="button"
+              disabled={busy === 'recommended'}
+              onClick={() =>
+                void act(
+                  'recommended',
+                  () => fetch('/api/agents/recommended', { method: 'POST' }),
+                  missingRecommended.length === 1 ? 'The recommended helper is added.' : 'The recommended helpers are added.',
+                )
+              }
+            >
+              Add the recommended helpers
+            </button>
+          </div>
+          {errors['recommended'] ? <div className="err-line">{errors['recommended']}</div> : null}
+        </div>
+      ) : null}
 
       {canWrite ? (
         adding ? (
@@ -184,6 +298,10 @@ function AgentForm({
   const [enabled, setEnabled] = useState(agent?.enabled ?? false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  // A tool it was given that is not on offer now — a connector switched off,
+  // a tool renamed — is still listed, so it can be unticked: a list that
+  // kept it unseen would be refused on save with no way to remove it.
+  const shownTools = [...availableTools, ...(agent?.tools ?? []).filter((t) => !availableTools.includes(t))]
 
   const submit = async (): Promise<void> => {
     setBusy(true)
@@ -219,7 +337,9 @@ function AgentForm({
           <input value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="researcher" autoComplete="off" />
           <span className="hint">
             Lower-case letters, digits and hyphens. It cannot be changed later — it is how the model
-            names this agent and what every audit entry about it refers to.
+            names this agent and what every audit entry about it refers to. It may not be the name of
+            one of Claude Code&rsquo;s own agent types (general-purpose, claude, explore, plan,
+            statusline-setup, fork) or of its delegation tool (agent, task).
           </span>
         </label>
       )}
@@ -276,12 +396,14 @@ function AgentForm({
       <fieldset style={{ border: 0, padding: 0, margin: '10px 0 0' }}>
         <legend style={{ fontSize: 12.5, fontWeight: 600, padding: 0 }}>Tools</legend>
         <span className="hint" style={{ display: 'block', marginBottom: 6 }}>
-          Tick nothing to let it inherit every tool the main agent has. Ticking narrows it — which
-          is usually what you want, because a subagent with one job should not be able to do the
-          others. High-risk tools still ask a person, whoever calls them.
+          Tick nothing and it has every tool chat has — the agency&rsquo;s and every enabled
+          connector&rsquo;s — except handing work on, which no helper can do. Ticking narrows it, which
+          is usually what you want: a helper with one job should not be able to do the others. A
+          connector is granted whole. Whatever it calls is checked exactly as chat&rsquo;s own calls are, so
+          a draft, a send or a connector call still waits for a person.
         </span>
         <div className="tool-grid">
-          {availableTools.map((t) => (
+          {shownTools.map((t) => (
             <label key={t} className="tool-check">
               <input
                 type="checkbox"
@@ -291,6 +413,7 @@ function AgentForm({
                 }
               />
               <code>{t}</code>
+              {grantOffered(t, availableTools) ? null : <span className="muted"> (not on offer now)</span>}
             </label>
           ))}
         </div>

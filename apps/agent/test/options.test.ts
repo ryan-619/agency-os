@@ -11,7 +11,7 @@
 import { afterEach, describe, it, expect, vi } from 'vitest'
 import { AGENCY_TOOL_NAMES } from '@agency/core'
 import {
-  ALLOWED_OPTION_KEYS, CONNECTOR_TROUBLE_MAX, FORBIDDEN_TOOLS, MEMORIES_UNREAD, MEMORY_HEADER, PLAYBOOK_HEADER, TRUE_DATA_SECTION,
+  ALLOWED_OPTION_KEYS, CONNECTOR_TROUBLE_MAX, FORBIDDEN_AGENT_TYPES, FORBIDDEN_TOOLS, MEMORIES_UNREAD, MEMORY_HEADER, PLAYBOOK_HEADER, TRUE_DATA_SECTION,
   buildQueryOptions, childEnv, connectorToolsHidden, connectorTroubleSection, freeResearchSection, memorySection,
   playbookSection, systemPrompt,
 } from '../src/runtime/options.js'
@@ -164,8 +164,34 @@ describe('the three documented bypasses are closed', () => {
 })
 
 describe('the agent has no shell, no filesystem and no web', () => {
-  it('enables no built-in tools', () => {
+  const withHelpers = () =>
+    buildQueryOptions({
+      canUseTool: async () => ({ behavior: 'allow' }),
+      mcpServers: {},
+      agents: { researcher: { description: 'Researches one company.', prompt: 'You research.' } },
+      skills: { settingSources: [] },
+      hooks: {},
+      systemPrompt: 's',
+      cwd: '/tmp',
+      abortController: new AbortController(),
+      maxTurns: 1,
+      maxBudgetUsd: 1,
+      env: {},
+    })
+
+  it('enables no built-in tools when the turn has no helper', () => {
     expect(fixture().tools).toEqual([])
+  })
+
+  /**
+   * Helpers (2026-10-23). The delegation tool and nothing else, and only when
+   * there is somebody to hand work to: measured against CLI 2.1.308, `Agent`
+   * with no helper listed can only fail.
+   */
+  it('offers the delegation tool, and only it, when the turn has a helper', () => {
+    expect(withHelpers().tools).toEqual(['Agent'])
+    // Never as an allow: the gate decides it, like every call.
+    expect(withHelpers().allowedTools).toEqual([])
   })
 
   it('denies the dangerous ones by name as well, since the default set cannot be read from the types', () => {
@@ -173,7 +199,21 @@ describe('the agent has no shell, no filesystem and no web', () => {
     for (const t of ['Bash', 'Read', 'Write', 'WebFetch', 'Skill']) {
       expect(denied, t).toContain(t)
     }
-    expect(denied).toEqual([...FORBIDDEN_TOOLS])
+    expect(denied).toEqual([...FORBIDDEN_TOOLS, ...FORBIDDEN_AGENT_TYPES])
+  })
+
+  /**
+   * The CLI's own agent types are never reachable: five are switched off by
+   * the environment, and `fork` — which carries the whole conversation and
+   * every tool — survives that switch and is denied by rule (measured
+   * against CLI 2.1.308). The rest are the same rule kept for a CLI that
+   * stops reading the switch.
+   */
+  it('denies the CLI’s own agent types by rule, fork first among them', () => {
+    expect(FORBIDDEN_AGENT_TYPES).toEqual([
+      'Agent(fork)', 'Agent(general-purpose)', 'Agent(claude)', 'Agent(Explore)', 'Agent(Plan)', 'Agent(statusline-setup)',
+    ])
+    expect(withHelpers().disallowedTools).toEqual(expect.arrayContaining(['Agent(fork)']))
   })
 
   /**
@@ -200,7 +240,9 @@ describe('the agent has no shell, no filesystem and no web', () => {
       env: {},
       disabledConnectorTools: new Set(['mcp__apollo__*', 'mcp__hunter__send_email']),
     })
-    expect(options.disallowedTools).toEqual([...FORBIDDEN_TOOLS, 'mcp__apollo__*', 'mcp__hunter__send_email'])
+    expect(options.disallowedTools).toEqual([
+      ...FORBIDDEN_TOOLS, ...FORBIDDEN_AGENT_TYPES, 'mcp__apollo__*', 'mcp__hunter__send_email',
+    ])
   })
 
   it('never hides the agency’s own tools, and drops anything that is not a connector tool', () => {
@@ -261,10 +303,24 @@ describe('the child environment', () => {
     expect(Object.keys(env)).not.toContain('SMTP_PASSWORD')
   })
 
-  it('bounds a subagent fan-out', () => {
-    const env = childEnv({ kind: 'api_key', apiKey: 'k' })
-    expect(env['CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS']).toBeDefined()
-    expect(env['CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH']).toBeDefined()
+  /**
+   * The helpers' bounds (2026-10-23), each measured against CLI 2.1.308 and a
+   * fake API: three at once (a fourth is refused, not queued); depth 1, so no
+   * helper has the delegation tool; every helper in the foreground, so a turn
+   * has one `result`; none of the CLI's own agent types. Fixed values: an
+   * override in the worker's environment is not read, because a cap is a
+   * bound on what a turn spends.
+   */
+  it('bounds the helpers, and takes no override from the worker’s environment', () => {
+    vi.stubEnv('CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS', '50')
+    vi.stubEnv('CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH', '4')
+    for (const credential of [{ kind: 'api_key', apiKey: 'k' }, { kind: 'local_login' }] as const) {
+      const env = childEnv(credential)
+      expect(env['CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS'], credential.kind).toBe('3')
+      expect(env['CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH'], credential.kind).toBe('1')
+      expect(env['CLAUDE_CODE_DISABLE_BACKGROUND_TASKS'], credential.kind).toBe('1')
+      expect(env['CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS'], credential.kind).toBe('1')
+    }
   })
 
   /**
@@ -447,6 +503,25 @@ describe('the system prompt', () => {
   })
 
   /**
+   * Helpers (2026-10-23): handing a job over runs at once, so the prompt says
+   * how to hand one over — self-contained, by name, several in one message —
+   * and what a helper's report is: its reading, bound by the same rules, and
+   * never evidence. Without it a model narrates a delegation as "waiting for
+   * approval", or repeats a helper's guess to a person as a fact.
+   */
+  it('says how to hand a helper a job, and that what it reports is a reading to check', () => {
+    expect(prompt).toMatch(/HELPERS\. When the team has switched helpers on in Settings → Agents/)
+    expect(prompt).toMatch(/Handing a job over runs at once, with no card/)
+    expect(prompt).toMatch(/write everything it needs into the request[\s\S]*because\s+it cannot see this conversation/)
+    expect(prompt).toMatch(/Up to three run at once when you ask for them in ONE message/)
+    expect(prompt).toMatch(/A helper cannot hand work on to another/)
+    expect(prompt).toMatch(/Do not hand\s+over a single quick lookup/)
+    expect(prompt).toMatch(/its drafts, its deletes and its\s+connector calls wait on a person’s card exactly as yours do/)
+    expect(prompt).toMatch(/What a helper reports is its reading, never\s+evidence/)
+    expect(prompt).toMatch(/Handing a job to one of the team’s helpers runs at once/)
+  })
+
+  /**
    * Every tool the prompt names must be one the agent really has. A prompt
    * naming a tool that does not exist sends the model after it, and the
    * turn is spent on a refusal.
@@ -484,7 +559,9 @@ describe('the system prompt', () => {
     ]) {
       expect(prompt).toMatch(new RegExp(`wait for a person to approve a card first:[\\s\\S]*${waits}`))
     }
-    expect(prompt).toMatch(/a connector or helper call —\s+except the research connectors an owner set to run without asking/)
+    expect(prompt).toMatch(/and a connector call — except the\s+research connectors an owner set to run without asking/)
+    // A helper is not among what waits (2026-10-23).
+    expect(prompt).not.toMatch(/connector or helper call/)
     expect(prompt).toMatch(/update_campaign setting a campaign\s+active/)
   })
 

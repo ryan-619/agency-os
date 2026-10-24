@@ -423,7 +423,11 @@ function ToolCard({ block }: { block: ToolBlock }) {
       <summary>
         <span className="tool-name">{block.displayName}</span>
         {block.risk !== 'low' ? <span className="pill pill-risk">{block.risk} risk</span> : null}
-        {block.agentId ? <span className="pill">subagent</span> : null}
+        {block.helper || block.agentId ? (
+          <span className="pill" title="A helper made this call, on a job the agent handed it">
+            {block.helper ? `${block.helper} helper` : 'helper'}
+          </span>
+        ) : null}
         <span className="tool-summary">
           {block.status === 'running' ? 'working…' : block.summary || (block.status === 'failed' ? 'failed' : 'done')}
         </span>
@@ -468,7 +472,9 @@ function ApprovalCard({
   return (
     <div className={`approval approval-${block.status}`}>
       <div className="approval-head">
-        <strong>The agent wants to {block.explain.replace(/\.$/, '')}</strong>
+        <strong>
+          {block.helper ? `The ${block.helper} helper` : 'The agent'} wants to {block.explain.replace(/\.$/, '')}
+        </strong>
         <span className="pill pill-risk">{block.risk} risk</span>
       </div>
       <ApprovalReadingView toolName={block.toolName} payload={block.payload} />

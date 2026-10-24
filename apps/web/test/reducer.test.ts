@@ -290,6 +290,86 @@ describe('how a turn ends', () => {
   })
 })
 
+/**
+ * Helpers (2026-10-23): a call a helper made carries the helper's slug, and
+ * the card says which helper rather than "subagent". A frame from a worker
+ * before then carries none, and still parses.
+ */
+describe('a helper’s calls', () => {
+  const call = (extra: Record<string, unknown>) =>
+    ev('tool_call', 2, TURN_A, {
+      toolUseId: 't1', toolName: 'mcp__agency__read_page', displayName: 'Read page',
+      input: {}, inputTruncated: false, risk: 'low', riskRule: 'read_only', ...extra,
+    })
+
+  it('keeps the helper on its tool card, and none on the main agent’s', () => {
+    const state = run([
+      ev('turn_started', 1, TURN_A, { userMessageId: 'u1' }),
+      call({ agentId: 'toolu_agent_1', helper: 'researcher' }),
+      ev('tool_call', 3, TURN_A, {
+        toolUseId: 't2', toolName: 'Agent', displayName: 'Asked the researcher: Research acme.in',
+        input: {}, inputTruncated: false, risk: 'medium', riskRule: 'delegation', agentId: null,
+      }),
+    ])
+    const tools = state.blocks.filter((b): b is ToolBlock => b.kind === 'tool')
+    expect(tools.map((b) => [b.agentId, b.helper])).toEqual([['toolu_agent_1', 'researcher'], [null, null]])
+  })
+
+  it('names the helper on an approval card it raised', () => {
+    const state = run([
+      ev('turn_started', 1, TURN_A, { userMessageId: 'u1' }),
+      ev('approval_requested', 2, TURN_A, {
+        approvalId: 'a1', toolUseId: 't1', toolName: 'mcp__agency__queue_touch', payload: {}, risk: 'high',
+        explain: 'Drafts a message.', expiresAt: '2026-10-23T12:00:00.000Z', helper: 'closer',
+      }),
+    ])
+    expect((state.blocks.find((b) => b.kind === 'approval') as ApprovalBlock).helper).toBe('closer')
+  })
+
+  it('parses a frame with a helper, and one from before helpers had a name', () => {
+    const base = {
+      seq: 1, sessionId: 's', turnId: 't', at: 'x', kind: 'tool_call', toolUseId: 't1', toolName: 'n',
+      displayName: 'N', input: {}, inputTruncated: false, risk: 'low', riskRule: 'read_only', agentId: 'p',
+    }
+    expect(parseFrame(JSON.stringify({ ...base, helper: 'researcher' }))).toMatchObject({ helper: 'researcher' })
+    expect(parseFrame(JSON.stringify(base))).not.toHaveProperty('helper')
+    expect(parseFrame(JSON.stringify({ ...base, helper: 7 }))).toBeNull()
+  })
+
+  /**
+   * Review, 2026-10-23: only the tool card's frame was ever parsed here — the
+   * card test above builds its event by hand — so dropping `helper` from the
+   * approval case of `parseChatEvent` broke no test, and every card a helper
+   * raised would have read "The agent wants to …". The browser parses every
+   * frame it is sent.
+   */
+  it('parses an approval card’s frame with a helper, one without, and refuses a helper that is not a name', () => {
+    const base = {
+      seq: 2, sessionId: 's', turnId: TURN_A, at: 'x', kind: 'approval_requested', approvalId: 'a1', toolUseId: 't1',
+      toolName: 'mcp__agency__queue_touch', payload: {}, risk: 'high', explain: 'Drafts a message.',
+      expiresAt: '2026-10-23T12:00:00.000Z',
+    }
+    const parsed = parseFrame(JSON.stringify({ ...base, helper: 'closer' }))
+    expect(parsed).toMatchObject({ kind: 'approval_requested', helper: 'closer' })
+    const state = run([ev('turn_started', 1, TURN_A, { userMessageId: 'u1' }), parsed!])
+    expect((state.blocks.find((b) => b.kind === 'approval') as ApprovalBlock).helper).toBe('closer')
+    const plain = parseFrame(JSON.stringify(base))
+    expect(plain).toMatchObject({ kind: 'approval_requested' })
+    expect(plain).not.toHaveProperty('helper')
+    expect(parseFrame(JSON.stringify({ ...base, helper: 7 }))).toBeNull()
+  })
+
+  it('restores the helper from a stored row, and none from a row written before it was kept', () => {
+    const blocks = blocksFromTranscript([
+      { id: '1', role: 'assistant', toolName: 'mcp__agency__read_page', toolUseId: 't1', turnId: TURN_A,
+        content: { kind: 'tool_call', input: {}, risk: 'low', displayName: 'Read page', helper: 'researcher' } },
+      { id: '2', role: 'assistant', toolName: 'mcp__agency__get_icp', toolUseId: 't2', turnId: TURN_A,
+        content: { kind: 'tool_call', input: {}, risk: 'low', displayName: 'Get icp' } },
+    ])
+    expect(blocks.map((b) => (b as ToolBlock).helper)).toEqual(['researcher', null])
+  })
+})
+
 describe('parseFrame', () => {
   /**
    * A deployed page and a redeployed worker disagree for as long as one tab

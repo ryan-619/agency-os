@@ -49,6 +49,27 @@ describe('describeApproval', () => {
   })
 
   /**
+   * Handing a job to a helper runs without a card since 2026-10-23; a card
+   * for one — from a gate that asks again — still reads as what it is, with
+   * the job's words as facts and the helper by its label.
+   */
+  it('words a job handed to a helper, by either name of the tool', () => {
+    const payload = { description: 'Research acme.in', prompt: 'Find out who runs acme.in.', subagent_type: 'researcher' }
+    for (const tool of ['Agent', 'Task']) {
+      const card = describeApproval(tool, payload)
+      expect(card.title, tool).toBe('Hand a task to the researcher')
+      expect(card.facts).toEqual([
+        { label: 'description', value: 'Research acme.in' },
+        { label: 'prompt', value: 'Find out who runs acme.in.' },
+        { label: 'Helper', value: 'researcher' },
+      ])
+    }
+    expect(describeApproval('Agent', { description: 'd', prompt: 'p' }).title).toBe('Hand a task to a helper')
+    // A connector's tool of that name is a connector's.
+    expect(describeApproval('mcp__crm__Agent', payload).title).toBe('Run Agent on the crm connector')
+  })
+
+  /**
    * The gate names a tool in full, and that is what reaches the card — in
    * chat and on /approvals. Keyed by the bare name, every agency card read
    * "Run queue_touch on the agency connector" until the prefix came off

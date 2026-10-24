@@ -70,6 +70,8 @@ const LABELS: Readonly<Record<string, string>> = {
   title: 'Title',
   // A memory's words (delete_memory, 0030) — and the words any tool names `text`.
   text: 'Words',
+  // The helper a job is handed to (the CLI's `Agent` tool, 2026-10-23).
+  subagent_type: 'Helper',
 }
 
 const TITLES: Readonly<Record<string, (p: Record<string, unknown>) => string>> = {
@@ -94,6 +96,17 @@ const TITLES: Readonly<Record<string, (p: Record<string, unknown>) => string>> =
   // the card is the asker's alone (`decidedOnlyByTheAsker`) — /approvals lists it to nobody else,
   // and the decide route refuses anybody else's click.
   delete_memory: (p) => `Forget your saved memory${str(p.text) ? ` “${String(p.text)}”` : ''} — it cannot be undone`,
+  // Handing a job to a helper (2026-10-23). It runs at once and raises no card
+  // — the gate checks it — so this title is for completeness: a card from a
+  // gate that once asked, or one that asks again, reads as what it is. The
+  // CLI's tool, so keyed by its own name (and its old one), never prefixed.
+  Agent: (p) => helperTitle(p),
+  Task: (p) => helperTitle(p),
+}
+
+function helperTitle(p: Record<string, unknown>): string {
+  const helper = str(p.subagent_type)
+  return `Hand a task to ${helper ? `the ${helper}` : 'a helper'}`
 }
 
 /** "3 contacts", "1 contact" — of a list the model sent, or "the listed contacts" when it sent none. */

@@ -1,8 +1,9 @@
 import { NextResponse } from 'next/server'
 import { assertCan } from '@agency/core'
-import { agentDefInput, appendAudit, createAgentDef, type AgencyDb } from '@agency/db/queries'
+import { agentDefInput, appendAudit, createAgentDef, isUniqueViolation, type AgencyDb } from '@agency/db/queries'
 import { auth } from '@/auth'
 import { getDb } from '@/lib/db'
+import { log } from '@/lib/logger'
 
 /**
  * Add a subagent (PROMPT.md §7).
@@ -14,7 +15,9 @@ import { getDb } from '@/lib/db'
  * mapper cannot be.
  *
  * Owner-only, because a subagent is an instruction set the model will follow
- * with the agency's tools in its hands.
+ * with the agency's tools in its hands. `agentDefInput` refuses a slug that is
+ * one of the CLI's own agent types or its delegation tool, and a tool entry
+ * that is not an agency tool that ships or a connector's (2026-10-23).
  */
 export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'
@@ -49,10 +52,20 @@ export async function POST(request: Request): Promise<NextResponse> {
   let row
   try {
     row = await createAgentDef(db, user.orgId, parsed.data)
-  } catch {
+  } catch (err) {
+    if (isUniqueViolation(err)) {
+      return NextResponse.json(
+        { error: `An agent with the slug "${parsed.data.slug}" already exists.` },
+        { status: 409 },
+      )
+    }
+    // Drizzle's message lists the bound parameters — the whole prompt — so
+    // the class is all that is logged. It used to answer every fault as a
+    // duplicate slug.
+    log.error('adding an agent failed', { error: err instanceof Error ? err.name : 'UnknownError' })
     return NextResponse.json(
-      { error: `An agent with the slug "${parsed.data.slug}" already exists.` },
-      { status: 409 },
+      { error: 'The agent could not be added because the database did not answer. Try again.' },
+      { status: 500 },
     )
   }
 

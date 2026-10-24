@@ -77,7 +77,7 @@ const OPTIONS_REFUSED_AS_PERMISSION_SHAPED: Readonly<Record<string, string>> = O
 
 /** Refused because nothing in this product needs them. None allows anything. */
 const OPTIONS_NOT_USED: Readonly<Record<string, string>> = Object.freeze({
-  agentProgressSummaries: 'progress summaries; the chat renders its own events',
+  agentProgressSummaries: 'a model-written status line per helper, from a fork of its conversation; the chat shows a helper’s tool calls instead',
   betas: 'API betas; none is used',
   continue: 'continues the most recent session on disk; a turn resumes its own thread by id',
   debug: 'CLI debug output',
@@ -86,12 +86,12 @@ const OPTIONS_NOT_USED: Readonly<Record<string, string>> = Object.freeze({
   enableFileCheckpointing: 'file checkpoints; there are no file tools',
   fallbackModel: 'a second model on overload; AGENT_MODEL names one',
   forkSession: 'forks a resumed session; threads are linear',
-  forwardSubagentText: 'subagent narration; the chat shows the main thread only',
+  forwardSubagentText: 'a helper’s narration; its words are not the answer — the chat shows its tool calls and its report',
   includeHookEvents: 'hook events in the stream; the hooks are this process’s own',
   loadTimeoutMs: 'session-store load timeout; there is no session store',
   maxThinkingTokens: 'a thinking budget; the 5.5 models take effort, not budget_tokens',
   outputFormat: 'structured output; the chat is prose',
-  perTaskStopAffordance: 'a stop control per background task; there are none',
+  perTaskStopAffordance: 'a stop control per background task; helpers run in the foreground (CLAUDE_CODE_DISABLE_BACKGROUND_TASKS)',
   persistSession: 'transcripts stay on disk so `resume` can read them',
   planModeInstructions: 'plan mode, which this product never enters',
   promptSuggestions: 'suggested next prompts',
@@ -109,12 +109,11 @@ const OPTIONS_NOT_USED: Readonly<Record<string, string>> = Object.freeze({
 /** Every key of `AgentDefinition` a row may NOT set, and why (agents.ts). */
 const AGENT_KEYS_REFUSED: Readonly<Record<string, string>> = Object.freeze({
   autoCompactWindow: 'new in 0.3.308: a compaction threshold; nothing to tune from a form',
-  background: 'runs the helper detached from the turn the gate is watching',
+  background: 'runs the helper detached from the turn the gate is watching; every helper runs in the foreground',
   criticalSystemReminder_EXPERIMENTAL: 'extra instructions from a form, above the system prompt',
   disallowedTools: 'the gate refuses; a row need not',
   effort: 'per-helper effort; inherited',
   initialPrompt: 'words sent as if a person typed them',
-  maxTurns: 'the turn’s own limits bound a helper',
   mcpServers: 'MCP servers a form could name — connectors are owner-reviewed rows, handed over by the worker',
   memory: 'the CLI’s file-backed memory, not the product’s (0030)',
   observer: 'a helper watching another',
@@ -169,6 +168,11 @@ describe('every AgentDefinition key of the installed SDK is decided', () => {
     )
     expect(unclassified, 'New AgentDefinition keys: decide each in AGENT_KEYS_REFUSED (a row never sets it) or ALLOWED_AGENT_KEYS').toEqual([])
     for (const key of Object.keys(AGENT_KEYS_REFUSED)) expect(keys, `"${key}" is no longer an AgentDefinition key`).toContain(key)
+    // None both set and refused. `maxTurns` moved across on 2026-10-23: the
+    // worker sets every helper's to the turn's own, because the turn's bounds
+    // the main thread alone (measured against CLI 2.1.308), and a row never
+    // sets it.
+    for (const key of ALLOWED_AGENT_KEYS) expect(Object.hasOwn(AGENT_KEYS_REFUSED, key), key).toBe(false)
   })
 })
 

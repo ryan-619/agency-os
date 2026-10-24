@@ -20,7 +20,9 @@ import { fileURLToPath } from 'node:url'
 import type { ChatEventBody } from '@agency/core'
 import { connectorToolsEveryTool, type ApprovalRow } from '@agency/db'
 import { makeCanUseTool, type GateDeps } from '../src/gate/can-use-tool.js'
-import { makePreToolUse, makePostToolUse, type HookDeps } from '../src/gate/pre-tool-use.js'
+import { makePreToolUse, makePostToolUse, makePostToolUseFailure, type HookDeps } from '../src/gate/pre-tool-use.js'
+import { MAX_HELPERS_AT_ONCE, createHelperJobs, createHelperNames } from '../src/gate/helpers.js'
+import { helpersBusyMessage } from '../src/gate/can-use-tool.js'
 import { createLedger, fingerprint } from '../src/gate/ledger.js'
 import { createApprovalWaiter, abortableSleep, type Decision } from '../src/gate/waiter.js'
 
@@ -625,7 +627,7 @@ describe('the PreToolUse backstop', () => {
     expect(out).toEqual({})
   })
 
-  it('audits every call, including a subagent’s', async () => {
+  it('audits every call, including a helper’s, by the helper’s name', async () => {
     const seen: Array<Record<string, unknown>> = []
     const hook = makePreToolUse({
       audit: async (_a, detail) => {
@@ -635,7 +637,33 @@ describe('the PreToolUse backstop', () => {
       disabledTools: new Set(),
     })
     await hook({ ...hookInput('mcp__agency__get_icp'), agent_id: 'sub-1', agent_type: 'qualifier' })
-    expect(seen[0]).toMatchObject({ agentId: 'sub-1', agentType: 'qualifier' })
+    await hook(hookInput('mcp__agency__get_icp'))
+    expect(seen[0]).toMatchObject({ agentId: 'sub-1', agentType: 'qualifier', helper: 'qualifier' })
+    expect(seen[1]).not.toHaveProperty('helper')
+  })
+
+  /**
+   * The hook is handed a helper's agent id AND its slug; `canUseTool` gets
+   * the id alone. The hook fires first, so it notes the pair for the gate —
+   * for every call, a read included, and before anything refuses it.
+   */
+  it('notes which helper an agent id is, for the gate to name it', async () => {
+    const helpers = createHelperNames()
+    const hook = makePreToolUse({ ...deps, helpers, disabledTools: new Set(['mcp__stripe__create_refund']) })
+    await hook({ ...hookInput('mcp__agency__get_icp'), agent_id: 'a-1', agent_type: 'researcher' })
+    await hook({ ...hookInput('mcp__stripe__create_refund'), agent_id: 'a-2', agent_type: 'qualifier' })
+    expect(helpers.slugOf('a-1')).toBe('researcher')
+    expect(helpers.slugOf('a-2')).toBe('qualifier')
+  })
+
+  /**
+   * Delegation is medium, so the hook answers 'ask' — which is what makes the
+   * CLI consult `canUseTool` for it at all: the tool's own permission check
+   * allows by default (measured against CLI 2.1.308).
+   */
+  it('asks for a job handed to a helper, so the gate checks it', async () => {
+    const out = await makePreToolUse(deps)(hookInput('Agent', { description: 'd', prompt: 'p', subagent_type: 'researcher' }))
+    expect(out['hookSpecificOutput']).toMatchObject({ permissionDecision: 'ask' })
   })
 
   it('declines to decide rather than allowing, if it fails', async () => {
@@ -1067,14 +1095,347 @@ describe('internal writes run without a card; what reaches a person keeps one', 
     expect(ensureApproval).toHaveBeenCalledTimes(1)
   })
 
-  it('still parks delegation to a subagent on a person', async () => {
+})
+
+/**
+ * Handing a job to a helper (operator decision, 2026-10-23). It runs at once
+ * with no card, and this is where it is checked: never from inside a helper,
+ * only to one of this turn's own helpers, and with everything but the job's
+ * description, its prompt and the helper's name dropped — so the helper runs
+ * on its own model, in the foreground, with no isolation the call asked for.
+ */
+describe('a job handed to a helper', () => {
+  const HELPERS = new Set(['qualifier', 'researcher'])
+  const job = (over: Record<string, unknown> = {}) => ({
+    description: 'Research acme.in',
+    prompt: 'Find out who runs acme.in and what it sells. Report each fact with the page it came from.',
+    subagent_type: 'researcher',
+    ...over,
+  })
+
+  it('runs at once, with no card, audited by helper and length — never the words', async () => {
     const ensureApproval = vi.fn(async () => approvalRow())
-    const { deps } = makeDeps({ ensureApproval })
-    await makeCanUseTool(deps)(
+    const details: Array<[string, Record<string, unknown>]> = []
+    const { deps, emitted, ledger } = makeDeps({
+      ensureApproval,
+      helpers: HELPERS,
+      audit: async (action, detail) => {
+        details.push([action, detail])
+      },
+    })
+    const result = await makeCanUseTool(deps)('Agent', job(), options())
+    expect(result).toEqual({
+      behavior: 'allow',
+      updatedInput: {
+        description: 'Research acme.in',
+        prompt: job().prompt,
+        subagent_type: 'researcher',
+        run_in_background: false,
+      },
+    })
+    expect(ensureApproval).not.toHaveBeenCalled()
+    expect(emitted.some((e) => e.kind === 'approval_requested')).toBe(false)
+    expect(details).toEqual([
+      ['agent.tool_allow', {
+        toolName: 'Agent', toolUseId: 'toolu_1', risk: 'medium', rule: 'delegation',
+        helper: 'researcher', chars: [...job().prompt].length,
+      }],
+    ])
+    expect(JSON.stringify(details)).not.toContain('acme.in')
+    // `Agent` is the CLI's, not an in-process handler: nothing would ever
+    // consume a grant, so none is recorded.
+    expect(ledger.outstanding).toBe(0)
+  })
+
+  /**
+   * Measured against CLI 2.1.308: left in, `model: 'opus'` ran a helper on
+   * claude-opus-5-5, and `run_in_background: true` ended the turn before the
+   * helper did. `isolation` asks for a git worktree or a remote run, which
+   * was not measured and is not wanted. All of it is dropped.
+   */
+  it('drops every key the model may not choose — model, effort, isolation, background and the rest', async () => {
+    const { deps } = makeDeps({ helpers: HELPERS })
+    const result = await makeCanUseTool(deps)(
       'Agent',
-      { description: 'research', prompt: 'look into acme', subagent_type: 'researcher' },
+      job({
+        model: 'opus', effort: 'max', isolation: 'worktree', run_in_background: true,
+        name: 'x', mode: 'bypassPermissions', team_name: 't', anything: 1,
+      }),
       options(),
     )
-    expect(ensureApproval).toHaveBeenCalledTimes(1)
+    expect(result).toMatchObject({ behavior: 'allow' })
+    const updated = (result as { updatedInput: Record<string, unknown> }).updatedInput
+    expect(Object.keys(updated).sort()).toEqual(['description', 'prompt', 'run_in_background', 'subagent_type'])
+    expect(updated['run_in_background']).toBe(false)
+  })
+
+  it('accepts the tool by its old name too', async () => {
+    const { deps } = makeDeps({ helpers: HELPERS })
+    expect(await makeCanUseTool(deps)('Task', job({ subagent_type: 'qualifier' }), options())).toMatchObject({
+      behavior: 'allow',
+      updatedInput: { subagent_type: 'qualifier' },
+    })
+  })
+
+  /**
+   * Depth 1 leaves a helper no delegation tool at all (measured); this is the
+   * gate's own word on it, for a CLI that forgets.
+   */
+  it('refuses a helper handing work on, and names the helper that tried', async () => {
+    const helperNames = createHelperNames()
+    helperNames.note('a9c4f62ae8732b4b1', 'researcher')
+    const details: Array<[string, Record<string, unknown>]> = []
+    const { deps } = makeDeps({
+      helpers: HELPERS,
+      helperNames,
+      audit: async (action, detail) => {
+        details.push([action, detail])
+      },
+    })
+    const result = await makeCanUseTool(deps)('Agent', job({ subagent_type: 'qualifier' }), options({ agentID: 'a9c4f62ae8732b4b1' }))
+    expect(result).toMatchObject({ behavior: 'deny', message: expect.stringContaining('cannot hand work on') })
+    expect(details).toEqual([
+      ['agent.tool_refused', expect.objectContaining({ rule: 'delegation', fromHelper: 'researcher' })],
+    ])
+  })
+
+  /**
+   * Only this turn's helpers. The CLI's own agent types have none of this
+   * product's instructions, and a `fork` carries the whole conversation; the
+   * environment and a deny rule keep them away too, and the gate does not
+   * rely on either.
+   */
+  it.each(['general-purpose', 'claude', 'Explore', 'Plan', 'statusline-setup', 'fork', 'Researcher', 'prospector'])(
+    'refuses a job for %s, which is not one of this turn’s helpers, naming the ones there are',
+    async (type) => {
+      const { deps, audited } = makeDeps({ helpers: HELPERS })
+      const result = await makeCanUseTool(deps)('Agent', job({ subagent_type: type }), options())
+      expect(result).toMatchObject({
+        behavior: 'deny',
+        message: expect.stringContaining('only qualifier, researcher can take work here'),
+      })
+      expect(audited).toEqual(['agent.tool_refused'])
+    },
+  )
+
+  it('refuses a job that names no helper, and says which there are', async () => {
+    const { deps } = makeDeps({ helpers: HELPERS })
+    const result = await makeCanUseTool(deps)('Agent', job({ subagent_type: undefined }), options())
+    expect(result).toMatchObject({ behavior: 'deny', message: expect.stringContaining('one of: qualifier, researcher') })
+  })
+
+  it('refuses every job when the turn has no helper', async () => {
+    for (const helpers of [undefined, new Set<string>()]) {
+      const { deps } = makeDeps(helpers ? { helpers } : {})
+      const result = await makeCanUseTool(deps)('Agent', job(), options())
+      expect(result).toMatchObject({ behavior: 'deny', message: expect.stringContaining('No helper is switched on') })
+    }
+  })
+
+  it('refuses a job with no words to work from', async () => {
+    const { deps } = makeDeps({ helpers: HELPERS })
+    for (const over of [{ prompt: '   ' }, { description: '' }, { prompt: 42 }]) {
+      const result = await makeCanUseTool(deps)('Agent', job(over), options())
+      expect(result, JSON.stringify(over)).toMatchObject({ behavior: 'deny', message: expect.stringContaining('Nothing was handed over') })
+    }
+  })
+
+  it('is still declined at once in a turn nobody is watching', async () => {
+    const { deps, audited } = makeDeps({ helpers: HELPERS, unattended: true })
+    const result = await makeCanUseTool(deps)('Agent', job(), options())
+    expect(result).toMatchObject({ behavior: 'deny', message: expect.stringContaining('may only read and scan') })
+    expect(audited).toEqual(['agent.tool_unattended'])
+  })
+})
+
+/**
+ * At most three helpers at once, counted by the gate (review, 2026-10-23).
+ * The CLI checks its own cap only after the gate has allowed a call:
+ * measured against 2.1.308, a fourth job in one message was allowed here,
+ * audited as handed over, and then refused by the CLI with "Do not retry …
+ * ask them to increase CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS" — a variable the
+ * worker fixes. Now the fourth is refused here, in our words, and audited as
+ * refused; a place comes back when the hooks after the call see it end.
+ */
+describe('three helpers at once', () => {
+  const HELPERS = new Set(['qualifier', 'researcher'])
+  const job = { description: 'Research one', prompt: 'Research one.test and report what you found.', subagent_type: 'researcher' }
+
+  const turn = () => {
+    const helperJobs = createHelperJobs()
+    const details: Array<[string, Record<string, unknown>]> = []
+    const { deps } = makeDeps({
+      helpers: HELPERS,
+      helperJobs,
+      audit: async (action, detail) => {
+        details.push([action, detail])
+      },
+    })
+    const hookDeps: HookDeps = { audit: async () => {}, log: { error: () => {} }, disabledTools: new Set(), helperJobs }
+    return { gate: makeCanUseTool(deps), helperJobs, details, post: makePostToolUse(hookDeps), failed: makePostToolUseFailure(hookDeps) }
+  }
+
+  it('refuses a fourth job while three are working, in its own words, and audits it as refused', async () => {
+    const t = turn()
+    expect(MAX_HELPERS_AT_ONCE).toBe(3)
+    for (const id of ['toolu_1', 'toolu_2', 'toolu_3']) {
+      expect(await t.gate('Agent', job, options({ toolUseID: id })), id).toMatchObject({ behavior: 'allow' })
+    }
+    const fourth = await t.gate('Agent', job, options({ toolUseID: 'toolu_4' }))
+    expect(fourth).toEqual({ behavior: 'deny', message: helpersBusyMessage() })
+    expect(helpersBusyMessage()).not.toMatch(/CLAUDE_CODE|retry/i)
+    expect(t.details.filter(([a]) => a === 'agent.tool_allow').map(([, d]) => d['toolUseId'])).toEqual(['toolu_1', 'toolu_2', 'toolu_3'])
+    expect(t.details.at(-1)).toEqual([
+      'agent.tool_refused',
+      { toolName: 'Agent', toolUseId: 'toolu_4', risk: 'medium', rule: 'delegation', helper: 'researcher', atCapacity: true },
+    ])
+  })
+
+  it('takes a job again once one has reported back, or the CLI refused it', async () => {
+    const t = turn()
+    for (const id of ['toolu_1', 'toolu_2', 'toolu_3']) await t.gate('Agent', job, options({ toolUseID: id }))
+    // A helper's own call ending, and a read, give nothing back.
+    await t.post({ hook_event_name: 'PostToolUse', tool_name: 'mcp__agency__get_icp', tool_use_id: 'toolu_1', agent_id: 'a1' })
+    expect(t.helperJobs.running()).toBe(3)
+    await t.post({ hook_event_name: 'PostToolUse', tool_name: 'Agent', tool_use_id: 'toolu_1', tool_response: {} })
+    expect(t.helperJobs.running()).toBe(2)
+    await t.failed({ hook_event_name: 'PostToolUseFailure', tool_name: 'Agent', tool_use_id: 'toolu_2', error: 'zero tools', is_interrupt: false })
+    expect(t.helperJobs.running()).toBe(1)
+    for (const id of ['toolu_5', 'toolu_6']) {
+      expect(await t.gate('Agent', job, options({ toolUseID: id })), id).toMatchObject({ behavior: 'allow' })
+    }
+    expect(await t.gate('Task', job, options({ toolUseID: 'toolu_7' }))).toMatchObject({ behavior: 'deny' })
+  })
+
+  it('counts on its own when it is handed no count — fewer helpers in a turn, never more', async () => {
+    const { deps } = makeDeps({ helpers: HELPERS })
+    const gate = makeCanUseTool(deps)
+    for (const id of ['toolu_1', 'toolu_2', 'toolu_3']) expect(await gate('Agent', job, options({ toolUseID: id }))).toMatchObject({ behavior: 'allow' })
+    expect(await gate('Agent', job, options({ toolUseID: 'toolu_4' }))).toMatchObject({ behavior: 'deny', message: helpersBusyMessage() })
+  })
+})
+
+/**
+ * A helper's own calls reach the same gate, named by the CLI's agent id
+ * (measured against CLI 2.1.308: `options.agentID`, the same string the
+ * PreToolUse hook is handed as `agent_id`, beside the helper's slug). Each is
+ * decided as the main agent's would be, and every path keeps working with
+ * the id set: the ledger, the research allow, a refused connector, a
+ * disabled tool, and a card — which now names the helper.
+ */
+describe('a helper’s own calls', () => {
+  const AGENT_ID = 'aafd1abe2fa4b293b'
+  const named = () => {
+    const helperNames = createHelperNames()
+    helperNames.note(AGENT_ID, 'researcher')
+    return helperNames
+  }
+
+  it('grants a helper’s read in the turn’s ledger, as the main agent’s, and names the helper on the row', async () => {
+    const details: Array<[string, Record<string, unknown>]> = []
+    const { deps, ledger } = makeDeps({
+      helperNames: named(),
+      audit: async (action, detail) => {
+        details.push([action, detail])
+      },
+    })
+    const input = { domain: 'acme.in' }
+    expect(await makeCanUseTool(deps)('mcp__agency__get_company', input, options({ agentID: AGENT_ID }))).toEqual({
+      behavior: 'allow',
+    })
+    // Keyed by the turn, so the in-process handler — which the helper's call
+    // reaches in this same process — consumes it.
+    expect(ledger.consume(fingerprint('turn-1', 'mcp__agency__get_company', JSON.stringify(input)))).toBe(true)
+    expect(details).toEqual([['agent.tool_allow', expect.objectContaining({ rule: 'read_only', helper: 'researcher' })]])
+  })
+
+  it('parks a helper’s draft on a person, and the card names the helper beside the payload, never in it', async () => {
+    const ensureApproval = vi.fn(async () => approvalRow())
+    const { deps, emitted } = makeDeps({ ensureApproval, helperNames: named() })
+    const input = { domain: 'acme.in', channel: 'email', subject: 'Hello', body: 'Hi' }
+    await makeCanUseTool(deps)('mcp__agency__queue_touch', input, options({ agentID: AGENT_ID }))
+    expect(ensureApproval).toHaveBeenCalledWith(expect.objectContaining({ payload: input }))
+    const card = emitted.find((e) => e.kind === 'approval_requested')
+    expect(card).toMatchObject({ helper: 'researcher', payload: input })
+  })
+
+  it('says nothing about a helper it was never told about, and nothing on the main agent’s card', async () => {
+    const ensureApproval = vi.fn(async () => approvalRow())
+    const unknown = makeDeps({ ensureApproval, helperNames: createHelperNames() })
+    await makeCanUseTool(unknown.deps)('mcp__agency__queue_touch', { channel: 'email' }, options({ agentID: AGENT_ID }))
+    expect(unknown.emitted.find((e) => e.kind === 'approval_requested')).not.toHaveProperty('helper')
+
+    const main = makeDeps({ ensureApproval, helperNames: named() })
+    await makeCanUseTool(main.deps)('mcp__agency__queue_touch', { channel: 'email' }, options())
+    expect(main.emitted.find((e) => e.kind === 'approval_requested')).not.toHaveProperty('helper')
+  })
+
+  /**
+   * Hooks fire inside helpers in the same process (measured), so what a
+   * helper's call showed reaches the conversation's ledger, and a connector
+   * that refuses a helper is stopped for the rest of the turn, as for the
+   * main agent.
+   */
+  it('feeds a helper’s results to the conversation’s ledger and the connector watch', async () => {
+    const added: string[] = []
+    const failed: string[] = []
+    const hook = makePostToolUse({
+      audit: async () => {},
+      log: { error: () => {} },
+      disabledTools: new Set(),
+      ledger: { addPerson: () => {}, addToolResult: (tool) => void added.push(tool), find: async () => [] },
+      connectors: { refused: () => null, fail: (server) => void failed.push(server), ok: () => {} },
+    })
+    const inside = { agent_id: AGENT_ID, agent_type: 'researcher', tool_use_id: 'toolu_h1' }
+    await hook({
+      hook_event_name: 'PostToolUse', tool_name: 'mcp__agency__read_page', tool_input: { url: 'https://acme.in' },
+      tool_response: [{ type: 'text', text: 'Acme Dental, Indiranagar' }], ...inside,
+    })
+    await hook({
+      hook_event_name: 'PostToolUse', tool_name: 'mcp__jina__search_web', tool_input: { query: 'acme' },
+      tool_response: [{ type: 'text', text: 'Error: Search failed for query "acme": Unauthorized' }], ...inside,
+    })
+    expect(added).toEqual(['mcp__agency__read_page'])
+    expect(failed).toEqual(['jina'])
+  })
+
+  it('lets a helper use a research server an owner switched on, refuses a disabled tool and a refused connector', async () => {
+    const reads = makeDeps({ readsWithoutCard: new Set(['mcp__tavily__*']), helperNames: named() })
+    expect(await makeCanUseTool(reads.deps)('mcp__tavily__tavily_search', { query: 'x' }, options({ agentID: AGENT_ID }))).toEqual({
+      behavior: 'allow',
+    })
+
+    const disabled = makeDeps({ disabledTools: new Set(['mcp__stripe__create_refund']) })
+    expect(
+      await makeCanUseTool(disabled.deps)('mcp__stripe__create_refund', {}, options({ agentID: AGENT_ID })),
+    ).toMatchObject({ behavior: 'deny' })
+
+    const refused = makeDeps({ connectors: { refused: (name) => (name === 'jina' ? 'auth' : null) } })
+    expect(
+      await makeCanUseTool(refused.deps)('mcp__jina__search_web', { query: 'x' }, options({ agentID: AGENT_ID })),
+    ).toMatchObject({ behavior: 'deny' })
+    expect(refused.audited).toEqual(['agent.tool_refused'])
+  })
+})
+
+describe('which helper is which', () => {
+  it('remembers a slug by agent id, and nothing not shaped like the CLI’s values', () => {
+    const names = createHelperNames()
+    names.note('a1', 'researcher')
+    names.note('a2', 'not a slug!')
+    names.note(42, 'qualifier')
+    names.note('x'.repeat(500), 'qualifier')
+    expect(names.slugOf('a1')).toBe('researcher')
+    expect(names.slugOf('a2')).toBeNull()
+    expect(names.slugOf(undefined)).toBeNull()
+    expect(names.slugOf(null)).toBeNull()
+    expect(names.slugOf('nobody')).toBeNull()
+  })
+
+  it('holds a bounded number', () => {
+    const names = createHelperNames()
+    for (let i = 0; i < 300; i += 1) names.note(`id${i}`, 'researcher')
+    expect(names.slugOf('id255')).toBe('researcher')
+    expect(names.slugOf('id256')).toBeNull()
   })
 })

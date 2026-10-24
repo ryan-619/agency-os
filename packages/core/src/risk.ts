@@ -46,8 +46,9 @@ export interface ToolCall {
   readonly toolName: string
   readonly input: Readonly<Record<string, unknown>>
   /** The SDK's `options.agentID` / the hook's `agent_id`. Non-null inside a
-   *  subagent. Recorded so an approval card can say who asked; it does NOT
-   *  change the verdict — a subagent is not more trusted than its parent. */
+   *  helper (a subagent). It does NOT change the verdict — a helper is not
+   *  more trusted than its parent; the gate refuses a helper's own
+   *  delegation by itself, and names the helper on its audit rows and card. */
   readonly agentId?: string | null
 }
 
@@ -284,8 +285,39 @@ const FORBIDDEN_BUILTINS: ReadonlySet<string> = new Set([
 ])
 
 /** The SDK's delegation tools. Named so they classify as delegation rather
- *  than falling through to "unregistered". */
+ *  than falling through to "unregistered". The CLI calls it `Agent` in the
+ *  request, in `canUseTool` and in the hooks, and `Task` in its `init` frame
+ *  and its permission denials — the old name, kept as an alias (measured
+ *  against CLI 2.1.308, 2026-10-23). */
 const DELEGATION_TOOLS: ReadonlySet<string> = new Set(['Agent', 'Task'])
+
+/** Whether a tool name is the CLI's delegation tool. Total, like `parseToolName`. */
+export function isDelegationTool(toolName: string): boolean {
+  return typeof toolName === 'string' && DELEGATION_TOOLS.has(toolName)
+}
+
+/**
+ * The agent types the CLI defines for itself, and the delegation tool's own
+ * names, which no helper in `agent_defs` may take as its slug (2026-10-23).
+ *
+ * The CLI keys its agent types by name beside ours. `general-purpose`,
+ * `claude`, `Explore`, `Plan` and `statusline-setup` are switched off for
+ * every turn (`CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS`), `fork` — which
+ * inherits the whole conversation and every tool — is denied by a rule
+ * (`Agent(fork)` in `disallowedTools`), and the gate hands work only to this
+ * turn's own helpers by slug. A helper sharing one of those names would be
+ * refused by the deny rule meant for the built-in, or would stand in for it,
+ * and `agent` and `task` read as the tool itself. Compared lower-cased:
+ * slugs are lower-case by the database's CHECK, and the built-ins are not.
+ */
+export const RESERVED_HELPER_SLUGS: readonly string[] = Object.freeze([
+  'general-purpose', 'claude', 'explore', 'plan', 'statusline-setup', 'fork', 'agent', 'task',
+])
+
+/** Whether a helper slug is one the CLI or the delegation tool already uses. */
+export function isReservedHelperSlug(slug: string): boolean {
+  return typeof slug === 'string' && RESERVED_HELPER_SLUGS.includes(slug.trim().toLowerCase())
+}
 
 /**
  * The shape `connectors_name_is_a_valid_mcp_server_name` enforces in the
@@ -377,11 +409,16 @@ export function classifyRisk(call: ToolCall): RiskVerdict {
     )
   }
 
-  // 4. Delegation. Medium, not low: a subagent is a fan-out of everything
-  //    below, and it is the one place a budget runs away. Not refused —
-  //    §7 is built on it.
+  // 4. Delegation. Medium, not low: a helper is a fan-out of everything
+  //    below, and the one place a budget runs away. Not refused — §7 is
+  //    built on it — and since 2026-10-23 run without a card
+  //    (`runsWithoutApproval`), with the gate checking which helper it names.
   if (parsed.source === 'delegation') {
-    return verdict('medium', 'delegation', 'Hands the task to a subagent, which will use tools of its own.')
+    return verdict(
+      'medium',
+      'delegation',
+      'Hands a task to one of the team’s helpers, which uses tools of its own — each one checked on its own.',
+    )
   }
 
   // 5 & 6. Our own tools: classified, or refused for not being classified.
@@ -434,8 +471,8 @@ export function classifyRisk(call: ToolCall): RiskVerdict {
 /**
  * Whether a classified call runs without a person deciding first.
  *
- * Reads, derived writes, and the agency's own INTERNAL writes run at once.
- * Everything else raises an approval card.
+ * Reads, derived writes, the agency's own INTERNAL writes, and handing a
+ * job to a helper run at once. Everything else raises an approval card.
  *
  * Internal writes used to raise a card too, and the operator decided against
  * that (2026-10-06): an agent that has to ask before it adds a note, moves a
@@ -457,9 +494,22 @@ export function classifyRisk(call: ToolCall): RiskVerdict {
  *    read as reaching them — that needs saying in so many words.
  *  - `connector_unreviewed` keeps its card. A third-party server's tool can
  *    send an email or post a message, and nobody here has read it.
- *  - `delegation` keeps its card. It writes nothing itself (every tool a
- *    subagent uses is classified on its own), but it is the one place a
- *    budget runs away, and the API balance is prepaid and small.
+ *  - `delegation` runs at once (operator decision, 2026-10-23: "make
+ *    delegation work so big research jobs run in parallel"). Handing a job
+ *    to a helper writes nothing and reaches nobody: every tool the helper
+ *    calls comes back to this same gate on its own, so its drafts, sends,
+ *    deletes and connector calls wait on cards exactly as the main agent's
+ *    do. It is the one place a budget runs away, and that is bounded where
+ *    it is spent rather than by a click: the turn's `maxBudgetUsd` and the
+ *    session's budget count a helper's spend (measured against CLI 2.1.308),
+ *    each helper runs under the turn's own step limit, at most three run at
+ *    once (counted by the gate, and told to the CLI), none hands work on
+ *    (CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1), and the gate names the helper
+ *    — only this turn's own, never one of the CLI's — and strips the model,
+ *    the effort and the isolation the call may ask for. An unattended turn
+ *    still declines it, before this is asked. The gate checks a job first
+ *    and then asks this, as for every call: were this to say no, the job
+ *    would wait on a card (gate-delegation-card.test.ts).
  *  - `changes_scoring` (`activate_icp`, 0021) keeps its card. It writes only
  *    the agency's own records, but it changes how every LATER scan is judged
  *    — and every company then needs a re-scan before its next proposal — so
@@ -474,13 +524,13 @@ export function classifyRisk(call: ToolCall): RiskVerdict {
  *
  * Keyed on the rule rather than `risk !== 'high'` because the tier is a
  * statement about danger and the rule is a statement about WHO is affected —
- * delegation is medium and still waits, and a future medium rule must be a
- * deliberate addition here rather than one that slips through. A refused
- * verdict never runs, whatever its rule.
+ * `changes_scoring` is medium and still waits, and a future medium rule must
+ * be a deliberate addition here rather than one that slips through. A
+ * refused verdict never runs, whatever its rule.
  */
 export function runsWithoutApproval(v: RiskVerdict): boolean {
   if (v.refuse) return false
-  return v.risk === 'low' || v.rule === 'writes_internal_state'
+  return v.risk === 'low' || v.rule === 'writes_internal_state' || v.rule === 'delegation'
 }
 
 // ---------------------------------------------------------------------------

@@ -436,6 +436,10 @@ describe('a stdio child launched the way the CLI launches it', () => {
       'CLAUDE_CONFIG_DIR',
       'CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS',
       'CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH',
+      // Switches, not credentials: helpers run in the foreground, and none of
+      // the CLI's own agent types is offered (2026-10-23).
+      'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS',
+      'CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS',
       // Switches, not credentials: what the CLI leaves out of the agent's context.
       'CLAUDE_CODE_DISABLE_AUTO_MEMORY',
       'CLAUDE_CODE_DISABLE_CLAUDE_MDS',

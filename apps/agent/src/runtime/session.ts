@@ -16,7 +16,9 @@
 import { randomUUID } from 'node:crypto'
 import { and, eq, isNull } from 'drizzle-orm'
 import type { McpServerConfig, Options } from '@anthropic-ai/claude-agent-sdk'
-import { parseIcpDefinition, type ChatEventBody, type Draft, type MemoryLine, type Principal } from '@agency/core'
+import {
+  AGENCY_TOOL_NAMES, parseIcpDefinition, type ChatEventBody, type Draft, type MemoryLine, type Principal,
+} from '@agency/core'
 import {
   activeIcpProfile, appendAudit, connectorFailuresSince, connectorsClearFailure, connectorsRecordFailure,
   enabledAgentDefs, ensureApproval, expireApproval, memoriesForTurn, readApproval, readPlaybook, schema,
@@ -26,6 +28,7 @@ import type { OpsContext, PageSpeedClient, PlacesClient, ToolContext } from '@ag
 import type { ConversationLedgers, SessionLedger } from '../chat/ledger.js'
 import { makeCanUseTool } from '../gate/can-use-tool.js'
 import { createConnectorWatch } from '../gate/connector-watch.js'
+import { createHelperJobs, createHelperNames } from '../gate/helpers.js'
 import { createLedger } from '../gate/ledger.js'
 import {
   makePostToolUse, makePostToolUseFailure, makePreToolUse, HOOK_TIMEOUT_SECONDS,
@@ -261,7 +264,18 @@ export async function buildTurnRuntime(
       return null
     }),
   ])
-  const subagents = buildAgents(agentRows, deps.log, playbook, memories)
+  // Each helper runs under the turn's own step limit, and is given only what
+  // this turn offers: the agency tools the in-process server lists (every one
+  // but those left out at boot) and the connectors handed over now, less the
+  // tools turned off (2026-10-23).
+  const subagents = buildAgents(agentRows, deps.log, playbook, memories, {
+    maxTurns: deps.maxTurns,
+    offered: {
+      agency: new Set(AGENCY_TOOL_NAMES.filter((name) => !deps.omitTools?.has(name))),
+      connectors: new Set(Object.keys(connectors.servers).filter((name) => name !== 'agency')),
+      disabledTools: connectors.disabledTools,
+    },
+  })
   if (Object.keys(connectors.servers).length > 0 || Object.keys(subagents.agents).length > 0) {
     deps.log.info('runtime assembled from the database', {
       // Names and transports only. A connector URL can carry a token in a
@@ -286,6 +300,19 @@ export async function buildTurnRuntime(
     clear: (name) => connectorsClearFailure(deps.db, { orgId: args.orgId, name }),
     log: deps.log,
   })
+
+  /**
+   * Which helper an agent id is, this turn (gate/helpers.ts): noted by the
+   * PreToolUse hook, read by the gate to name a helper on its card and its
+   * audit rows (2026-10-23).
+   */
+  const helperNames = createHelperNames()
+  /**
+   * The jobs this turn's helpers are working on (gate/helpers.ts): the gate
+   * takes a place as it hands one over, at most three, and the hooks after
+   * the call give it back.
+   */
+  const helperJobs = createHelperJobs()
 
   /** What this chat session has shown the agent, kept across its turns; see chat/ledger.ts. */
   const conversation = deps.conversations?.forSession({
@@ -318,6 +345,11 @@ export async function buildTurnRuntime(
     readsWithoutCard: connectors.readsWithoutCard,
     // A connector that refused earlier in this turn is refused at once.
     connectors: connectorWatch,
+    // The helpers this turn was built with, from the same `buildAgents`
+    // result the CLI is handed: the only names a delegation may give.
+    helpers: new Set(Object.keys(subagents.agents)),
+    helperNames,
+    helperJobs,
     audit,
     emit: args.emit,
     markGated: () => {},
@@ -378,6 +410,8 @@ export async function buildTurnRuntime(
     disabledTools: connectors.disabledTools,
     ledger: conversation,
     connectors: connectorWatch,
+    helpers: helperNames,
+    helperJobs,
   }
 
   const icpRow = await activeIcpProfile(deps.db, args.orgId)

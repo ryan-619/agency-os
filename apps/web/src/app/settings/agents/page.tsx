@@ -1,9 +1,13 @@
 import { redirect } from 'next/navigation'
 import { AGENCY_TOOL_NAMES, can } from '@agency/core'
-import { enabledConnectors, listAgentDefs, type AgencyDb } from '@agency/db/queries'
+import {
+  enabledConnectors, isReservedAgentSlug, listAgentDefs, missingRecommendedAgents, recommendedDifferences,
+  type AgencyDb,
+} from '@agency/db/queries'
 import { auth, signOut } from '@/auth'
 import { Shell } from '@/components/shell'
 import { AgentsPanel } from '@/components/settings/agents'
+import { recommendedAgents } from '@/lib/agent-recommended'
 import { getDb } from '@/lib/db'
 
 /**
@@ -17,6 +21,11 @@ import { getDb } from '@/lib/db'
  * now: the app's own tools plus every ENABLED connector's namespace. Offering
  * a tool that is not there produces a subagent that silently cannot do its
  * job, and the failure surfaces as a confusing answer rather than an error.
+ *
+ * Since 2026-10-23 chat hands these helpers work at once, with no card, so
+ * the page also says which of the four seeded helpers differ from the
+ * recommended version in `seed/agents.json` — a live database keeps its own
+ * rows — and offers to update them, or to add any that are missing.
  */
 export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'
@@ -53,6 +62,9 @@ export default async function AgentsPage() {
     ...connectors.map((c) => `mcp__${c.name}__*`),
   ]
 
+  const recommended = recommendedAgents()
+  const missing = missingRecommendedAgents(rows, recommended)
+
   const signOutAction = async () => {
     'use server'
     await signOut({ redirectTo: '/signin' })
@@ -62,9 +74,12 @@ export default async function AgentsPage() {
     <Shell user={user} current="agents" signOut={signOutAction}>
       <h1>Agents</h1>
       <p className="lede">
-        Subagents the main agent can hand work to. Each has its own instructions and its own tools,
-        and the main agent decides when to use one by reading its description. Delegating is not
-        free: a subagent runs its own turns against the same budget.
+        Helpers chat can hand a job to. Each has its own instructions and its own tools, and chat
+        chooses one by reading its description. A helper starts at once, with no card, and chat can
+        run up to three at a time — but every tool a helper calls is checked exactly as chat&rsquo;s own
+        calls are, so a draft, a send or a connector call still waits for a person (apart from the
+        research connectors an owner set to run without asking). A helper cannot hand work on to
+        another, and what it spends counts against chat&rsquo;s own budget for that message and that thread.
       </p>
       <AgentsPanel
         agents={rows.map((r) => ({
@@ -76,7 +91,10 @@ export default async function AgentsPage() {
           tools: r.tools,
           model: r.model,
           enabled: r.enabled,
+          reserved: isReservedAgentSlug(r.slug),
+          recommendedDiff: recommendedDifferences(r, recommended),
         }))}
+        missingRecommended={missing.map((m) => ({ slug: m.slug, name: m.name, enabled: m.enabled }))}
         availableTools={availableTools}
         canWrite={can({ id: user.id, orgId: user.orgId, role: user.role }, 'agents:write')}
       />

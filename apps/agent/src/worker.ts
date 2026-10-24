@@ -744,10 +744,18 @@ async function beginTurn(args: {
             seq: seq++, role: 'assistant', content: { text: event.text },
           })
         } else if (event.kind === 'tool_call') {
+          // A helper's call keeps the helper's slug in its content (jsonb, no
+          // migration), so a reloaded thread can name it (2026-10-23). Rows
+          // written before then carry none, and reload without the helper's
+          // pill; nor does a reload know which `Agent` call a helper's call
+          // hung off.
           await appendChatMessage(db, {
             orgId: who.orgId, sessionId: req.chatSessionId, turnId: runtime.turnId,
             seq: seq++, role: 'assistant', toolName: event.toolName, toolUseId: event.toolUseId,
-            content: { kind: 'tool_call', input: event.input, risk: event.risk, displayName: event.displayName },
+            content: {
+              kind: 'tool_call', input: event.input, risk: event.risk, displayName: event.displayName,
+              ...(event.helper ? { helper: event.helper } : {}),
+            },
           })
         } else if (event.kind === 'tool_result') {
           await appendChatMessage(db, {

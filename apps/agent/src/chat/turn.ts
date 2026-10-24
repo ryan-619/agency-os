@@ -186,6 +186,36 @@ export function startTurn(deps: TurnDeps, req: TurnRequest): RunningTurn {
     },
     usd: deps.usd,
     sessionCostUsd: (turnUsd) => deps.usd(sessionCostBefore + turnUsd),
+    // This turn's jobs for helpers, so their frames and results are named.
+    helperCalls: new Map(),
+  }
+
+  /**
+   * The tool calls shown this turn that no result has answered yet, so the
+   * turn can close them when it ends (2026-10-23). Stop or the wall clock
+   * kills the CLI with its helpers (measured against 2.1.308: no request
+   * after the abort), and nothing then answers the `Agent` call or a
+   * helper's call in flight: the card said "working…" under a finished turn,
+   * and again after a reload, from the stored rows. A call left open only
+   * by a worker that died stays open, as it was when it died.
+   */
+  const unanswered = new Set<string>()
+  const closeUnanswered = (): void => {
+    for (const toolUseId of unanswered) {
+      const job = mapCtx.helperCalls?.get(toolUseId)
+      emit({
+        kind: 'tool_result',
+        toolUseId,
+        ok: false,
+        summary: job
+          ? `The turn ended before ${job.helper ? `the ${job.helper}` : 'the helper'} reported back.`
+          : 'No answer came back before the turn ended.',
+        detail: null,
+        detailTruncated: false,
+        durationMs: 0,
+      })
+    }
+    unanswered.clear()
   }
 
   const run = async (): Promise<void> => {
@@ -259,6 +289,8 @@ export function startTurn(deps: TurnDeps, req: TurnRequest): RunningTurn {
           if (body.kind === 'cost') {
             costSeenUsd += Number.parseFloat(body.turnCostUsd)
           }
+          if (body.kind === 'tool_call' && body.toolUseId) unanswered.add(body.toolUseId)
+          if (body.kind === 'tool_result') unanswered.delete(body.toolUseId)
           emit(body)
         }
       }
@@ -312,6 +344,16 @@ export function startTurn(deps: TurnDeps, req: TurnRequest): RunningTurn {
         }
       } catch (err) {
         deps.log.error('could not cancel the approvals this turn left pending', {
+          turnId: deps.turnId,
+          error: err instanceof Error ? err.name : 'UnknownError',
+        })
+      }
+      // Every call still shown as working is answered: the turn is over, and
+      // nothing else will. Never allowed to throw, like the cancel above.
+      try {
+        closeUnanswered()
+      } catch (err) {
+        deps.log.error('could not close the calls this turn left unanswered', {
           turnId: deps.turnId,
           error: err instanceof Error ? err.name : 'UnknownError',
         })

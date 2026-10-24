@@ -316,6 +316,24 @@ const riskNote = (d: unknown): string => {
   const risk = word(d, 'risk')
   return risk ? ` (${risk} risk)` : ''
 }
+/**
+ * The helper a call was made inside (2026-10-23): `helper`, the slug the gate
+ * records, or `agentType`, which `agent.tool_pre` has carried since Phase 2 —
+ * the CLI's name for the agent that made the call. Slug-shaped only, so a
+ * value in any other shape names nobody.
+ */
+const HELPER_SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/
+const helperOf = (d: unknown): string | null => matching(d, 'helper', HELPER_SLUG) ?? matching(d, 'agentType', HELPER_SLUG)
+/** " (inside the researcher helper)", or nothing for a call chat made itself. */
+const insideNote = (d: unknown): string => {
+  const helper = helperOf(d)
+  return helper ? ` (inside the ${helper} helper)` : ''
+}
+/** " (low risk, inside the researcher helper)" — the risk and the helper in one bracket. */
+const callNote = (d: unknown): string => {
+  const parts = join([word(d, 'risk') && `${word(d, 'risk')} risk`, helperOf(d) && `inside the ${helperOf(d)} helper`], ', ')
+  return parts ? ` (${parts})` : ''
+}
 /** "the campaign “Q3 SaaS”", or "a campaign" when the row carries no name. */
 const theNamed = (d: unknown, noun: string, key = 'name'): string => {
   const n = text(d, key, 80)
@@ -1037,34 +1055,56 @@ const SENTENCES: Readonly<Record<string, Template>> = {
     ])
     return `${done || 'looked at a reply and changed nothing'}; nothing was sent`
   },
-  'agent.tool_pre': (c) => `was about to call ${tool(c.d)}${riskNote(c.d)}`,
-  'agent.tool_post': (c) => `finished ${tool(c.d)}`,
+  // A call made inside a helper (2026-10-23) says which, from `helper` or the
+  // hook's `agentType`.
+  'agent.tool_pre': (c) => `was about to call ${tool(c.d)}${callNote(c.d)}`,
+  'agent.tool_post': (c) => `finished ${tool(c.d)}${insideNote(c.d)}`,
   // Since 2026-10-06 the agency's own internal writes run at once too, and the
   // row carries their real tier: "it is low risk" would be false of them.
   'agent.tool_allow': (c) => {
     const risk = word(c.d, 'risk')
+    // Handing a helper a job (operator decision, 2026-10-23): no card, and the
+    // row carries the helper's slug and the request's length, never its words.
+    if (word(c.d, 'rule') === 'delegation') {
+      const helper = helperOf(c.d)
+      return `handed a task to ${helper ? `the ${helper} helper` : 'a helper'} — it runs at once, and every tool it uses is checked on its own`
+    }
+    const ran = `ran ${tool(c.d)}${insideNote(c.d)}`
     // A read-only research server an owner set to run without asking (connector-reads, 2026-10-07).
     if (word(c.d, 'rule') === 'connector_read') {
-      return `ran ${tool(c.d)} without asking — a research connector that only searches and reads, which an owner set to run without asking`
+      return `${ran} without asking — a research connector that only searches and reads, which an owner set to run without asking`
     }
-    if (risk === null || risk === 'low') return `ran ${tool(c.d)} without asking — it is low risk`
+    if (risk === null || risk === 'low') return `${ran} without asking — it is low risk`
     if (word(c.d, 'rule') === 'writes_internal_state') {
-      return `ran ${tool(c.d)} without asking — it changes only the agency's own records, and sends nothing`
+      return `${ran} without asking — it changes only the agency's own records, and sends nothing`
     }
-    return `ran ${tool(c.d)} without asking${riskNote(c.d)}`
+    return `${ran} without asking${riskNote(c.d)}`
   },
   'agent.tool_refused': (c) => {
     const rule = word(c.d, 'rule')
-    return `was refused ${tool(c.d)}${riskNote(c.d)}${rule ? ` by the rule ${rule}` : ''}`
+    // A job the gate would not hand over (2026-10-23). Its `helper` is not
+    // read here: on these rows it names either the helper the job was for or
+    // the helper that tried to hand work on, and the row does not say which.
+    if (rule === 'delegation') {
+      if (flag(c.d, 'known') === false) {
+        return `was refused handing a task to a helper${riskNote(c.d)}: it named none of this chat's helpers`
+      }
+      // The gate counts the helpers at work (review, 2026-10-23).
+      if (flag(c.d, 'atCapacity') === true) {
+        return `was refused handing a task to a helper${riskNote(c.d)}: three helpers were already working, the most there may be at once`
+      }
+      return `was refused handing a task to a helper${riskNote(c.d)} by the rule delegation`
+    }
+    return `was refused ${tool(c.d)}${callNote(c.d)}${rule ? ` by the rule ${rule}` : ''}`
   },
   // Not "an owner turned it off": a catalog server's send tools are off by
   // default until an owner saves a list, and nobody chose that for this row.
   'agent.tool_disabled': (c) =>
-    `was refused ${tool(c.d)}: it is turned off in Settings → Connectors, so nobody was asked`,
+    `was refused ${tool(c.d)}${insideNote(c.d)}: it is turned off in Settings → Connectors, so nobody was asked`,
   // The morning brief (0020) may only read and scan.
   'agent.tool_unattended': (c) =>
     `was declined ${tool(c.d)} in the morning brief: a run nobody is watching may only read and scan, so it was left as a next step for a person`,
-  'approval.requested': (c) => `asked a person to approve ${tool(c.d)}${riskNote(c.d)}`,
+  'approval.requested': (c) => `asked a person to approve ${tool(c.d)}${callNote(c.d)}`,
   'approval.approved': (c) => {
     if (c.row.actor !== 'agent') return `approved ${tool(c.d)}`
     const by = c.person(detailValue(c.d, 'decidedBy'))
@@ -1080,8 +1120,15 @@ const SENTENCES: Readonly<Record<string, Template>> = {
   'approval.orphaned_by_worker_restart': (c) =>
     `cancelled a pending approval for ${tool(c.d)}: the worker restarted while it waited`,
   'turn.interrupted_by_worker_restart': () => 'marked a chat turn interrupted: the worker restarted mid-turn',
-  'agent.created': (c) => `created ${theNamed(c.d, 'subagent', 'slug')}`,
-  'agent.updated': (c) => `updated ${theNamed(c.d, 'subagent', 'slug')}`,
+  // Settings → Agents' recommended helpers (2026-10-23) say so.
+  'agent.created': (c) =>
+    flag(c.d, 'recommended') === true
+      ? `added the recommended version of ${theNamed(c.d, 'subagent', 'slug')}`
+      : `created ${theNamed(c.d, 'subagent', 'slug')}`,
+  'agent.updated': (c) =>
+    flag(c.d, 'recommended') === true
+      ? `updated ${theNamed(c.d, 'subagent', 'slug')} to the recommended version`
+      : `updated ${theNamed(c.d, 'subagent', 'slug')}`,
   'agent.deleted': (c) => `deleted ${theNamed(c.d, 'subagent', 'slug')}`,
   'agent.enabled': (c) => `enabled ${theNamed(c.d, 'subagent', 'slug')}`,
   'agent.disabled': (c) => `disabled ${theNamed(c.d, 'subagent', 'slug')}`,

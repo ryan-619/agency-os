@@ -29,11 +29,12 @@
 import type {
   PostToolUseFailureHookInput, PostToolUseHookInput, PreToolUseHookInput, SyncHookJSONOutput,
 } from '@anthropic-ai/claude-agent-sdk'
-import { classifyRisk, connectorResultFailure } from '@agency/core'
+import { classifyRisk, connectorResultFailure, isDelegationTool } from '@agency/core'
 import { connectorToolsIsDisabled } from '@agency/db'
 import { toolResponseText, type SessionLedger } from '../chat/ledger.js'
 import { disabledToolMessage } from './can-use-tool.js'
 import { connectorRefusalSentence, connectorServerOf, type ConnectorWatch } from './connector-watch.js'
+import type { HelperJobs, HelperNames } from './helpers.js'
 
 export interface HookDeps {
   readonly audit: (action: string, detail: Record<string, unknown>) => Promise<void>
@@ -53,6 +54,35 @@ export interface HookDeps {
   readonly ledger?: SessionLedger | undefined
   /** This turn's watch on connectors that refuse; the same one `canUseTool` asks. */
   readonly connectors?: ConnectorWatch | undefined
+  /**
+   * Which helper is which this turn (gate/helpers.ts). The hook is handed a
+   * helper's agent id AND its slug, `canUseTool` the id alone, and the hook
+   * fires first — so it notes the pair for the gate to name the helper.
+   */
+  readonly helpers?: Pick<HelperNames, 'note'> | undefined
+  /**
+   * The jobs this turn's helpers are working on — the same count the gate
+   * takes a place from as it hands a job over. Both hooks after a call give
+   * the place back when the call was a job handed to a helper: PostToolUse
+   * once the helper has reported back, PostToolUseFailure when the CLI
+   * refused the job after the gate allowed it (measured against 2.1.308).
+   */
+  readonly helperJobs?: Pick<HelperJobs, 'end'> | undefined
+}
+
+/** A job handed to a helper has ended: give its place back. Never throws. */
+function jobEnded(deps: HookDeps, toolName: unknown, toolUseId: unknown): void {
+  if (typeof toolName !== 'string' || !isDelegationTool(toolName)) return
+  try {
+    deps.helperJobs?.end(toolUseId)
+  } catch {
+    // A count that cannot be kept costs the turn a helper, never the call.
+  }
+}
+
+/** A helper's slug on an audit row, when the hook says one made the call. */
+function helperOf(h: { agent_id?: unknown; agent_type?: unknown } | null | undefined): Record<string, unknown> {
+  return h && typeof h.agent_id === 'string' && typeof h.agent_type === 'string' ? { helper: h.agent_type } : {}
 }
 
 /** A connector's answer is read this far for a refusal: an error says what it is at its start. */
@@ -79,6 +109,16 @@ export function makePreToolUse(deps: HookDeps) {
       const h = input as PreToolUseHookInput
       if (h?.hook_event_name !== 'PreToolUse') return {}
 
+      // A helper's call: note which helper the agent id is, before anything
+      // can refuse it, so `canUseTool` and every card can name it. Best-effort.
+      if (h.agent_id !== undefined) {
+        try {
+          deps.helpers?.note(h.agent_id, h.agent_type)
+        } catch {
+          // Naming the helper is decoration; deciding is not.
+        }
+      }
+
       // Turned off in Settings → Connectors: denied before classification,
       // and without waiting for anything — there is nobody to ask. The audit
       // is recorded best-effort: the refusal must not depend on it, and if
@@ -91,6 +131,7 @@ export function makePreToolUse(deps: HookDeps) {
             toolUseId: h.tool_use_id,
             agentId: h.agent_id ?? null,
             agentType: h.agent_type ?? null,
+            ...helperOf(h),
           })
           .catch(() => {})
         return {
@@ -117,6 +158,7 @@ export function makePreToolUse(deps: HookDeps) {
         rule: verdict.rule,
         agentId: h.agent_id ?? null,
         agentType: h.agent_type ?? null,
+        ...helperOf(h),
       })
 
       if (verdict.refuse) {
@@ -167,6 +209,7 @@ export function makePostToolUse(deps: HookDeps) {
       const h = input as Partial<PostToolUseHookInput> | null
       if (h?.hook_event_name !== 'PostToolUse') return {}
       const toolName = typeof h.tool_name === 'string' ? h.tool_name : null
+      jobEnded(deps, toolName, h.tool_use_id)
 
       // A connector refusing IN BAND — jina's "Error: Search failed …
       // Unauthorized", tavily's {"error":…,"status":429} — which the CLI
@@ -208,6 +251,7 @@ export function makePostToolUse(deps: HookDeps) {
           .audit('agent.tool_post', {
             toolName: toolName ?? null,
             toolUseId: h.tool_use_id ?? null,
+            ...helperOf(h),
           })
           .catch((err: unknown) => quietly(() => deps.log.error('PostToolUse audit failed', { error: errorClass(err) })))
       } catch (err) {
@@ -230,12 +274,15 @@ export function makePostToolUse(deps: HookDeps) {
  * refusal of its own; anything else — a page the connector could not fetch,
  * an interrupted call, the agency's own tools — is left as the CLI reported
  * it. A failure is never added to the ledger: an error shows nothing true.
+ * A job handed to a helper that the CLI refused gives its place back
+ * (2026-10-23).
  */
 export function makePostToolUseFailure(deps: HookDeps) {
   return async (input: unknown): Promise<SyncHookJSONOutput> => {
     try {
       const h = input as Partial<PostToolUseFailureHookInput> | null
       if (h?.hook_event_name !== 'PostToolUseFailure') return {}
+      jobEnded(deps, h.tool_name, h.tool_use_id)
       if (h.is_interrupt === true || !deps.connectors) return {}
       const server = connectorServerOf(h.tool_name)
       if (server === null) return {}

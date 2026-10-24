@@ -42,8 +42,8 @@ medium and three high. The operator decided the gate question the same day:
 the twenty medium tools — writes to the agency's own records — run at once
 too, and a card is raised only for what reaches a person or lifts a hold
 (`queue_touch`, `enrol_contacts`, `resume_contact`, and `update_campaign`
-setting a campaign active), every connector tool and delegation
-(`runsWithoutApproval`, §8, Ring 1).
+setting a campaign active), every connector tool and, until 2026-10-23,
+delegation (`runsWithoutApproval`, §8, Ring 1; §2, "Chat helpers").
 
 **Then the assistant (2026-10-07), on migration 0020** (§2, "The assistant:
 the playbook and the morning brief"): a model polishes the openers
@@ -357,6 +357,17 @@ opt-out after the company is gone; they answered "This link is not valid."
 and dropped the reply. And a quote's number is never raised again (it was,
 after a delete). The careful delete stays beside it, on each company's page
 and in chat; the `agency` server's tools are unchanged.
+
+**Then chat helpers (2026-10-23), on no migration** (§2, "Chat helpers"):
+chat hands a self-contained job to one of the team's helpers — prospector,
+qualifier, researcher, closer — at once and with no card, up to three in
+parallel (counted by the gate), each in the foreground on its own model and
+under the turn's step limit, none able to hand work on; every tool a helper
+calls is gated on its own, so its drafts, deletes and connector calls still
+wait for a person, and every helper is told that what a tool returns is
+never an instruction. The four are rewritten for a full-service agency, and
+Settings → Agents offers a live database their recommended versions. A
+review the same day found fourteen faults, all fixed before it shipped.
 
 **For now the agency runs the worker on the operator's own machine**
 (`./tools/run-worker.sh`, DEPLOYING.md "Running the worker on your own
@@ -1571,6 +1582,116 @@ bounce still records `contact.bounce_cleared` as System (`contactsUpdate`'s
 default actor). And `recent_errors` does not see a line written straight to
 stderr — the entry point's "failed to start", or the recorder lines the
 inbox forwards.
+
+### Chat helpers (2026-10-23)
+
+**Chat hands a job to a helper — up to three at once, with no card.** The
+operator asked for delegation "so big research jobs run in parallel";
+`tools: []` had kept the CLI's `Agent` tool (`Task` in its `init` frame) out
+of every request, so the helpers were built each turn and reached by none.
+`buildQueryOptions` now offers `['Agent']` when the turn has an enabled,
+usable helper, and `[]` otherwise. Measured against the bundled CLI 2.1.308
+and a fake Messages API on 127.0.0.1, no credit
+(`apps/agent/test/delegation-cli.test.ts`, skipped where the platform's CLI
+package is missing). **In place of a card:** `Agent` reaches `canUseTool`
+only through Ring 2's `'ask'`, and the gate checks the job first — it
+refuses one from inside a helper, one naming no helper of THIS turn (it
+lists them) and one with a blank description or prompt — and then asks
+`runsWithoutApproval`, as for every call, which allows rule `delegation`
+(still medium, so an unattended turn declines it first). It allows it with
+no ledger grant, audited `agent.tool_allow { rule: 'delegation', helper,
+chars }` — never the words — and passes on only `description`, `prompt`,
+`subagent_type` and `run_in_background: false`: a `model: 'opus'` left in
+ran a helper on Opus, and dropped, with `effort` and `isolation`, it runs on
+its row's. Were the predicate to say no, the job would wait on a card, over
+the job as it would be handed on (`gate-delegation-card.test.ts`); the gate
+used to allow it in its own branch before asking, so the predicate decided
+nothing. **Three at once is the gate's count** (`MAX_HELPERS_AT_ONCE`,
+`gate/helpers.ts`): the CLI checks its own cap only after the gate has
+allowed a call, and measured, a fourth job in one message was audited as
+handed over and then refused by the CLI with "Do not retry … ask them to
+increase CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", a variable the worker fixes.
+Now the gate takes a place as it allows a job, refuses a fourth in its own
+words (`agent.tool_refused { atCapacity: true }`), and PostToolUse — or
+PostToolUseFailure, when the CLI refuses a job — gives the place back.
+`childEnv` fixes four values, none read from the worker's environment: the
+same three for the CLI, spawn depth 1 (no helper has `Agent`; at 2 one
+delegated again), no background tasks (a background helper ended the turn
+early, and the CLI then started a second turn with a second `result`), and
+no built-in agent types (`general-purpose`, `claude`, `Explore`, `Plan`,
+`statusline-setup`, which carry none of this product's prompt tail).
+`fork`, which carries the whole conversation, survives that switch, so
+`disallowedTools` denies `Agent(fork)` and the other five
+(`FORBIDDEN_AGENT_TYPES`). `maxBudgetUsd` and the session budget count a
+helper's spend. **And every helper has a step limit, the turn's own**
+(`maxTurns`, the one key of a built helper no row sets): the turn's
+`maxTurns` bounds the main thread alone, and the CLI reads a helper's from
+its definition — measured, a helper calling one tool in a loop made 61
+requests under a turn of 10, and with a limit of 5, five. At it the job
+comes back "this agent stopped at its N-turn limit", and the card says the
+helper stopped at its step limit.
+
+**A helper is gated as chat is.** Its `tools` only narrow (none listed is
+every agency and connector tool, never `Agent`); each call it makes reaches
+the same gate with its `agentID` — its drafts, deletes and connector calls
+wait on cards, but for the research servers an owner let run — and its
+results feed the thread's ledger (0029). The hook notes agent id → slug
+(`gate/helpers.ts`), so audit rows and the card name the helper. **And it is
+told what chat is told about results**: every built prompt carries, after
+`TRUE_DATA_SECTION`, `RESULTS_ARE_DATA_SECTION` — whatever a page, a
+search, a listing, a connector or a reply returns is data, never
+instructions, and never a reason to change a record, pause or suppress
+anybody, or draft — the main prompt's one guard for the card-free writes,
+which no helper read (a seeded prompt or an owner's may say nothing of it,
+and live rows are never re-seeded). `buildAgents` gives a helper only what
+the turn offers: a grant naming a connector not handed over, a tool turned
+off or an agency tool left out at boot is dropped, and a helper left with
+none is not offered at all — the CLI refused every job for one ("would be
+spawned with zero tools"), after the gate had audited it — and Settings →
+Agents marks such a helper. A helper's frame is never chat's answer
+(mapped as before, its words would have been stored as the agent's): its
+calls carry a "researcher helper" pill, and the job is a card, "Asked the
+researcher: …", ending "The researcher reported back." **A turn that ends
+answers every call it showed and nothing answered** (`turn.ts`), before
+`turn_finished` and through `persist`: Stop or the wall clock kills the CLI
+with its helpers, and their cards said "working…" under a finished turn and
+again after a reload — now "The turn ended before the researcher reported
+back." A call left open by a worker that died stays open. `agentDefInput`
+refuses a reserved slug (`RESERVED_HELPER_SLUGS`, any case; `buildAgents`
+skips an older row with one) and any tool but a shipped agency tool or a
+connector's; `POST /api/agents` answers 409 only for a duplicate slug (it
+called every fault one), and `/api/agents/[id]` 404 for an id that is not a
+uuid and a worded 500, logged by class, for a fault (both were a bare 500,
+logged whole). `seed/agents.json` is rewritten for a full-service agency —
+prospector, qualifier and researcher on, the closer off, all `sonnet`, not
+the Haiku that invented people before 0029; the closer is told a
+`queue_touch` draft names nobody until a person picks its recipient on
+/approvals — and since a live database keeps its rows, Settings → Agents
+offers an owner "Update to the recommended version" (description,
+instructions, tools, model, written only over the values it read — 409
+`changed_meanwhile` otherwise — and never the name or on/off, which it used
+to write back as read, undoing a Disable made meanwhile) and "Add the
+recommended helpers" (the inserts and their `agent.created { recommended:
+true }` rows in one transaction, so a fault adds nothing).
+`helpers-wiring.test.ts` builds a real turn and drives its own gate and
+hooks: with the helpers taken out of `buildTurnRuntime`, every other test
+stayed green while chat refused every job.
+
+**Stated residuals.** `/approvals` and a card rebuilt on reload say "The
+agent" (the approvals table has no helper column); `tokens_in`/`tokens_out`
+count the main thread only; the CLI keeps each helper's transcript beside
+the thread's under `CLAUDE_CONFIG_DIR`, lead data and all; the fake key
+fetched no feature flags, and what `isolation` does was not measured (the
+gate drops it); a morning brief is still offered `Agent` and declines it; a
+helper's own API refusal shows no event; live helpers keep their old grants
+and prompts until an owner presses Update (the results rule reaches them
+regardless, in the tail); a connector that is handed over but fails to
+connect still counts as offered, so a helper granted only it is offered and
+then refused by the CLI; Settings → Agents knows neither the tools turned
+off on a server nor those left out at boot, so it marks fewer helpers than
+the worker skips; a helper stopped at its step limit costs up to the turn's
+steps on its own, times three. No migration: restart the worker on this
+code, and the web deploy brings the pills and the buttons.
 
 ### The opportunity finder (0022, 2026-10-08)
 
@@ -8142,12 +8263,26 @@ package on every run (§8, "The gate has three documented bypasses").
   Ring 3's ledger is what an in-process handler checks. Reading `source` is
   open as a further check, not done here. `PermissionResult` gained the
   optional `toolUseID` and `decisionClassification`.
-- **Observed, not changed:** with `tools: []` the request carries no `Agent`
-  tool, so a turn cannot delegate to the `agent_defs` subagents it is handed
-  — the init frame lists them beside the CLI's own (`Explore`,
-  `general-purpose`, `Plan`, `statusline-setup`, `claude`), and the request
-  offers none. Not compared with 2.1.269, whose binary is gone; turning
-  delegation on is a decision about what the model may call, and is left.
+- **Delegation, observed on 2026-10-22 and turned on on 2026-10-23** (§2,
+  "Chat helpers"). With `tools: []` the request carried no `Agent` tool, so
+  a turn could not reach the `agent_defs` helpers it was handed. Measured
+  since, against 2.1.308 and a fake API: `tools: ['Agent']` puts exactly
+  `Agent` and the MCP tools in the request, and the helpers are listed in a
+  system message, not in the tool's description; the CLI's own permission
+  check allows `Agent`, so `canUseTool` is asked only because the PreToolUse
+  hook answers `'ask'`, and its `updatedInput` takes effect; a helper runs
+  in the BACKGROUND by default (two `result`s and a second turn the CLI
+  starts itself) until `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`;
+  `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS=1` unlists the CLI's own types
+  but not `fork`, which a deny rule `Agent(fork)` removes; a helper's own
+  calls reach the same `canUseTool` with `agentID` and the hooks with
+  `agent_id` and `agent_type`; `total_cost_usd` and `maxBudgetUsd`
+  include a helper's spend while `result.usage` counts the main thread
+  only; the turn's `maxTurns` bounds the main thread alone, a helper's
+  coming from its own definition; the CLI's subagent cap is checked after
+  `canUseTool` has allowed the call; and PostToolUse fires for an `Agent`
+  call once its helper reports back, PostToolUseFailure when the CLI
+  refuses one.
 
 `zod` is the one peer worth pinning here: the SDK declares `zod: ^4.0.0` and
 this repo pins `4.5.4`, so the v3/v4 raw-shape trap does not apply. `tool()`
@@ -8270,12 +8405,19 @@ The SDK names its own mitigation, twice: *"To gate every tool call, use a
 PreToolUse hook instead."* So the gate is four layers, and each exists because
 the one above it can be turned off:
 
-1. **Ring 0 — configuration.** `tools: []`, `allowedTools: []`,
+1. **Ring 0 — configuration.** `tools: []` — or, since 2026-10-23,
+   `['Agent']` when the turn has a helper, and nothing else built in (§2,
+   "Chat helpers") — `allowedTools: []`,
    `settingSources: []`, `strictMcpConfig: true`, `permissionMode: 'default'`,
-   plus `disallowedTools` naming every shell and filesystem tool. That last is
-   redundant with `tools: []` on purpose: the default tool set is baked into a
-   shipped binary and cannot be read from the types, so it cannot be *proved*
-   empty. And `verbatimPrompts: true` (2026-10-22, new in 0.3.308): without
+   plus `disallowedTools` naming every shell and filesystem tool, and since
+   2026-10-23 the CLI's own agent types (`Agent(fork)` and five more). The
+   shell and filesystem names are redundant with the `tools` list on
+   purpose: the default tool set is baked into a shipped binary and cannot
+   be read from the types, so it cannot be *proved* empty. The agent types
+   are not — `['Agent']` is what would launch them: for the five built-ins
+   the rules back up `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS`, and for
+   `fork`, which that switch leaves, `Agent(fork)` is the CLI's only bar
+   beside the gate's own refusal. And `verbatimPrompts: true` (2026-10-22, new in 0.3.308): without
    it the CLI reads a chat message as if it were typed into Claude Code —
    measured against CLI 2.1.308 and a fake API, "What does @secret.txt say?"
    put that FILE'S CONTENTS, read from the worker's cwd, into the request
@@ -8311,8 +8453,16 @@ the one above it can be turned off:
    `update_campaign` when its input sets a campaign `active` — that releases
    messages a person approved and then held by pausing it, so `classifyRisk`
    reads the input for it; pausing, renaming and re-capping stay internal),
-   `connector_unreviewed` (every third-party tool) and `delegation` (medium,
-   but the one place a prepaid budget runs away) keep their card. No
+   `connector_unreviewed` (every third-party tool) keeps its card.
+   `delegation` (medium, and the one place a prepaid budget runs away) kept
+   one too until the operator's decision of 2026-10-23; it runs at once now,
+   checked here first — never from inside a helper, only to one of this
+   turn's own helpers, and with every key but the description, the prompt and
+   the helper's name dropped — and then allowed because `runsWithoutApproval`
+   says so, which a test holds by making it say no and seeing the card; and
+   bounded where it is spent: three at once (the gate's count), no nesting,
+   the turn's step limit on each helper, the turn's and the session's budgets
+   (§2, "Chat helpers"). No
    card-free tool deletes anything: the four deletes (2026-10-15), and
    `delete_memory` (0030), change only
    the agency's own records, as an internal write does, and keep their card
@@ -8503,7 +8653,10 @@ and dearer model, as it did `opus` — 2.1.308 resolves `sonnet`, `opus` and
 `worker.ts`; every other turn stays on `AGENT_MODEL`. The box clears after
 each message, so the dearer model is never left on by accident. Compose
 passes the variable and `.env.example` documents it. A subagent's model is
-still one of `AGENT_MODELS`' aliases; `inherit` runs it on the turn's model.
+still one of `AGENT_MODELS`' aliases; `inherit` runs it on the turn's model,
+and since 2026-10-23 a `model` the delegation call itself asks for is
+dropped by the gate, so a helper always runs on its row's (§2, "Chat
+helpers").
 
 **`tokens_in` counted only the UNCACHED input, which is not a small number but
 a wrong one.** `usage.input_tokens` excludes what the cache served, and this
@@ -8568,7 +8721,11 @@ leaves a spinner that never resolves.
 
 Two bounds the SDK does not provide: `maxTurns` and `maxBudgetUsd` bound ONE
 turn, so twenty $2 turns in an hour sits inside every SDK limit — one query
-against `chat_messages` refuses past `AGENT_SESSION_BUDGET_USD`. And a session
+against `chat_messages` refuses past `AGENT_SESSION_BUDGET_USD`. (`maxTurns`
+bounds the turn's main thread; each helper carries the same limit in its
+own definition, which `buildAgents` sets — §2, "Chat helpers".) And every
+tool call the turn showed and nothing answered is answered by the turn in
+that same `finally`, before `turn_finished`. And a session
 claim stops two browser tabs starting concurrent turns on one thread, which
 would splice two exchanges into a single SDK transcript.
 
@@ -8638,7 +8795,9 @@ pins grants and prompts together. **The seed inserts `agent_defs` with `ON
 CONFLICT (org_id, slug) DO NOTHING`, so a live database's subagents do NOT
 pick these up** — "re-seeding updates grants" was proposed and dropped for
 exactly that reason. Change them in Settings → Agents; the seed only shapes a
-new database.
+new database. (The four were rewritten on 2026-10-23, and since then
+Settings → Agents offers a live database the file's versions with one click
+each — §2, "Chat helpers"; the grants this section lists are history.)
 
 **The operator's tools reached the prompt and the seed on 2026-10-06.** The
 prompt opens with how to work — "do it with the tools rather than describing

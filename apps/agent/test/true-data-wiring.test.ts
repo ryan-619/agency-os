@@ -136,7 +136,8 @@ describe('the person’s memories reach their own turns, and nothing else', () =
   })
 
   it('hands them to the prompt and the helpers, and to nothing else', () => {
-    expect(runtime).toMatch(/buildAgents\(agentRows, deps\.log, playbook, memories\)/)
+    // Since 2026-10-23 the turn's limits and what it offers follow them (helpers-wiring.test.ts).
+    expect(runtime).toMatch(/buildAgents\(agentRows, deps\.log, playbook, memories, \{/)
     const prompt = runtime.slice(runtime.indexOf('systemPrompt: systemPrompt('))
     expect(prompt.slice(0, prompt.indexOf('cwd: deps.cwd'))).toMatch(/\btroubled,\s*memories,\s*\)/)
     // Exactly four mentions: the read's binding, its warning's words, the helpers and the prompt.

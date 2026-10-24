@@ -11,8 +11,8 @@
 import { describe, it, expect } from 'vitest'
 import {
   DECIDED_ONLY_BY_THE_ASKER, DECIDED_ONLY_BY_THE_ASKER_NAMES, decidedOnlyByTheAsker,
-  AGENCY_TOOL_NAMES, AGENCY_TOOL_RISK, PERMITTED_TOOLS,
-  classifyRisk, parseToolName, runsWithoutApproval, type Risk, type RiskRule,
+  AGENCY_TOOL_NAMES, AGENCY_TOOL_RISK, PERMITTED_TOOLS, RESERVED_HELPER_SLUGS,
+  classifyRisk, isDelegationTool, isReservedHelperSlug, parseToolName, runsWithoutApproval, type Risk, type RiskRule,
 } from '../src/risk.js'
 
 const call = (toolName: string, input: Record<string, unknown> = {}) =>
@@ -388,10 +388,22 @@ describe('runsWithoutApproval', () => {
     }
   })
 
-  it('keeps a card on delegation, which writes nothing itself but spends', () => {
-    const v = call('Agent', { description: 'research', prompt: 'look into acme', subagent_type: 'researcher' })
-    expect(v.rule).toBe('delegation')
-    expect(runsWithoutApproval(v)).toBe(false)
+  /**
+   * Operator decision, 2026-10-23: handing a job to a helper runs at once.
+   * It writes nothing and reaches nobody — every tool the helper calls is
+   * classified, and carded, on its own — and its spend is bounded by the
+   * turn's budget, three at once and no nesting, not by a click. Still
+   * medium, so an unattended turn (which asks the tier first) declines it.
+   */
+  it('runs delegation at once, still at the medium tier, by its own rule', () => {
+    for (const tool of ['Agent', 'Task']) {
+      const v = call(tool, { description: 'research', prompt: 'look into acme', subagent_type: 'researcher' })
+      expect(v, tool).toMatchObject({ risk: 'medium', rule: 'delegation', refuse: false })
+      expect(runsWithoutApproval(v), tool).toBe(true)
+    }
+    // The rule lets it run, not the tier: the other medium rule still waits.
+    expect(runsWithoutApproval({ risk: 'medium', rule: 'changes_scoring', explain: 'x', refuse: false })).toBe(false)
+    expect(runsWithoutApproval({ risk: 'medium', rule: 'delegation', explain: 'x', refuse: true })).toBe(false)
   })
 
   it('never runs a refused call, even one that names an internal-write rule', () => {
@@ -405,6 +417,34 @@ describe('runsWithoutApproval', () => {
 
 // Review, 2026-10-16: a delete_memory card carries one person's memory word for word, and any
 // member could read and approve it on /approvals. It is the asker's alone.
+describe('the delegation tool and the names it keeps', () => {
+  it('knows the CLI’s delegation tool by both its names, and nothing else', () => {
+    expect(isDelegationTool('Agent')).toBe(true)
+    expect(isDelegationTool('Task')).toBe(true)
+    for (const name of ['agent', 'mcp__agency__Agent', 'mcp__x__Task', 'Bash', '', 'AgentTool']) {
+      expect(isDelegationTool(name), name).toBe(false)
+    }
+  })
+
+  /**
+   * A helper may not share a name with one of the CLI's own agent types or
+   * with the tool itself (2026-10-23): it would be refused by the deny rule
+   * meant for the CLI's agent, or stand in for it.
+   */
+  it('reserves the CLI’s agent types and the tool’s names, case aside', () => {
+    expect([...RESERVED_HELPER_SLUGS].sort()).toEqual(
+      ['agent', 'claude', 'explore', 'fork', 'general-purpose', 'plan', 'statusline-setup', 'task'],
+    )
+    expect(Object.isFrozen(RESERVED_HELPER_SLUGS)).toBe(true)
+    for (const slug of ['fork', 'Explore', 'PLAN', ' claude ', 'general-purpose', 'Task']) {
+      expect(isReservedHelperSlug(slug), slug).toBe(true)
+    }
+    for (const slug of ['researcher', 'qualifier', 'forker', 'explorer', 'planner', 'claude-helper', '']) {
+      expect(isReservedHelperSlug(slug), slug).toBe(false)
+    }
+  })
+})
+
 describe('decidedOnlyByTheAsker', () => {
   it('names delete_memory, and nothing that is the team’s to decide', () => {
     expect([...DECIDED_ONLY_BY_THE_ASKER]).toEqual(['delete_memory'])

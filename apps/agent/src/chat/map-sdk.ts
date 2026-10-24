@@ -17,10 +17,19 @@
  *  - **`total_cost_usd` is CUMULATIVE**, documented as "each result carries
  *    the running total so far, so read the latest result rather than summing
  *    across results". Adding them up across turns multiplies the bill.
+ *
+ * And a third, since helpers run (2026-10-23): **a frame with
+ * `parent_tool_use_id` set is a helper's**, labelled with the id of the
+ * `Agent` call that started it. A helper's words are not the agent's answer,
+ * so such a frame never closes or writes an answer block; only its tool calls
+ * are shown, each naming the helper. The `Agent` call itself is a tool card,
+ * "Asked the <helper>: <what for>", which completes when the helper's report
+ * comes back as its result — and the main agent's next message says what it
+ * found.
  */
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk'
 import {
-  classifyRisk, correctedCostUsd, truncateJson, type ChatEventBody, type TurnEndReason,
+  classifyRisk, correctedCostUsd, isDelegationTool, truncateJson, type ChatEventBody, type TurnEndReason,
 } from '@agency/core'
 
 /** Tool input and result bodies are capped; an approval payload never is. */
@@ -33,6 +42,30 @@ export interface MapContext {
   readonly usd: (n: number) => string
   /** The running session total, including this turn. */
   readonly sessionCostUsd: (turnUsd: number) => string
+  /**
+   * This turn's `Agent` calls, by tool_use id (2026-10-23): which helper
+   * each named and what for. Filled as the calls arrive and read when a
+   * helper's frames, and the call's own result, come back. The turn owns
+   * it (one per turn); without it a helper is named from its frame alone.
+   */
+  readonly helperCalls?: Map<string, HelperCall>
+}
+
+/** One `Agent` call: the helper it named, and the short description the model gave it. */
+export interface HelperCall {
+  readonly helper: string | null
+  readonly description: string
+}
+
+/** The longest description shown in a card's header; the whole input is a click away. */
+const HELPER_DESCRIPTION_MAX = 120
+
+/** "Asked the researcher: Research acme.in" — the card for a job handed to a helper. */
+export function helperCallTitle(call: HelperCall): string {
+  const what = call.description.replace(/\s+/g, ' ').trim()
+  const short = what.length > HELPER_DESCRIPTION_MAX ? `${what.slice(0, HELPER_DESCRIPTION_MAX)}…` : what
+  const who = call.helper ? `the ${call.helper}` : 'a helper'
+  return short ? `Asked ${who}: ${short}` : `Asked ${who}`
 }
 
 /** A friendlier label than `mcp__agency__search_companies` for a card header. */
@@ -198,6 +231,44 @@ function summarise(content: unknown): string {
 }
 
 /**
+ * The CLI's own words when a helper stopped at its step limit
+ * (`AgentDefinition.maxTurns`, which the worker sets to the turn's): the job
+ * still comes back as a result, not an error, reading "NOTE: this agent
+ * stopped at its 3-turn limit before finishing. It was still calling tools
+ * and had produced no report." (measured against CLI 2.1.308). Read, never
+ * shown.
+ */
+const STOPPED_AT_LIMIT = /this agent stopped at its \d+-turn limit before finishing/i
+
+/** All the text of a tool result, for reading the CLI's own words in it. */
+function allText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return (content as ContentBlock[]).map((b) => (typeof b?.text === 'string' ? b.text : '')).join('\n')
+}
+
+/** What the card says when a helper's job comes back. */
+function handedBackSummary(call: HelperCall, content: unknown): string {
+  const who = call.helper ? `The ${call.helper}` : 'The helper'
+  return STOPPED_AT_LIMIT.test(allText(content))
+    ? `${who} stopped at its step limit before it reported back.`
+    : `${who} reported back.`
+}
+
+/**
+ * Which helper a frame came from: the `Agent` call it hangs off, as this turn
+ * remembered it, else the SDK's own label on the frame (`subagent_type`,
+ * typed in 0.3.308 and measured on 2.1.308's frames) — a turn that resumed
+ * mid-job never saw the call. Null when neither says.
+ */
+function helperOf(parent: string, msg: SDKMessage, ctx: MapContext): string | null {
+  const remembered = ctx.helperCalls?.get(parent)?.helper
+  if (remembered) return remembered
+  const labelled = (msg as { subagent_type?: unknown }).subagent_type
+  return typeof labelled === 'string' && labelled !== '' ? labelled : null
+}
+
+/**
  * Translate one SDK message.
  *
  * Returns an array because one message can be several events — an assistant
@@ -225,11 +296,21 @@ export function mapSdkMessage(msg: SDKMessage, ctx: MapContext): ChatEventBody[]
       const message = msg.message as unknown as { id?: string; content?: ContentBlock[] }
       const blocks = message?.content ?? []
       const out: ChatEventBody[] = []
+      // A helper's frame (2026-10-23): labelled with the `Agent` call that
+      // started it. The CLI forwards a foreground helper's tool calls and not
+      // its narration (measured against 2.1.308), and nothing a helper says
+      // is the agent's answer either way.
+      const parent = msg.parent_tool_use_id
+      const helper = parent === null ? null : helperOf(parent, msg, ctx)
 
       // The API refused. Its own words are in `content`, but they are an API
       // diagnostic rather than an answer, so they are NOT rendered as the
       // agent speaking — the reader gets a sentence naming who has to do what.
       const refusal = (msg as { error?: string }).error
+      // Inside a helper, nothing: the helper's job comes back to the main
+      // agent as a failed `Agent` result, and a refusal that is about the
+      // account refuses the main agent's next request too, which says so.
+      if (refusal && parent !== null) return []
       if (refusal) {
         if (refusal === 'invalid_request' && tooLong(blocks)) return [PROMPT_TOO_LONG]
         const outdated = cliTooOld(blocks)
@@ -249,36 +330,50 @@ export function mapSdkMessage(msg: SDKMessage, ctx: MapContext): ChatEventBody[]
 
       // No text here: the deltas above already carried it. This closes the
       // block and gives the browser a stable id for the finished message.
-      out.push({
-        kind: 'message_complete',
-        messageId: message?.id ?? msg.uuid,
-        text: blocks
-          .filter((b) => b?.type === 'text')
-          .map((b) => b.text ?? '')
-          .join(''),
-      })
+      // Never for a helper's frame: it would close the main agent's block
+      // early, and the worker would store the helper's words as the agent's.
+      if (parent === null) {
+        out.push({
+          kind: 'message_complete',
+          messageId: message?.id ?? msg.uuid,
+          text: blocks
+            .filter((b) => b?.type === 'text')
+            .map((b) => b.text ?? '')
+            .join(''),
+        })
+      }
 
       for (const block of blocks) {
         if (block?.type !== 'tool_use') continue
         const toolName = block.name ?? ''
-        const verdict = classifyRisk({
-          toolName,
-          input: (block.input ?? {}) as Record<string, unknown>,
-          agentId: msg.parent_tool_use_id,
-        })
+        const rawInput = (block.input ?? {}) as Record<string, unknown>
+        const verdict = classifyRisk({ toolName, input: rawInput, agentId: parent })
         const [input, inputTruncated] = truncateJson(block.input ?? {}, WIRE_BUDGET_BYTES)
+        let displayName = displayNameFor(toolName)
+        // The main agent handing a job over: remembered, so the helper's
+        // frames and the job's result can be named, and titled for a person.
+        if (parent === null && isDelegationTool(toolName)) {
+          const call: HelperCall = {
+            helper: typeof rawInput['subagent_type'] === 'string' ? rawInput['subagent_type'] : null,
+            description: typeof rawInput['description'] === 'string' ? rawInput['description'] : '',
+          }
+          if (block.id) ctx.helperCalls?.set(block.id, call)
+          displayName = helperCallTitle(call)
+        }
         out.push({
           kind: 'tool_call',
           toolUseId: block.id ?? '',
           toolName,
-          displayName: displayNameFor(toolName),
+          displayName,
           input,
           inputTruncated,
           risk: verdict.risk,
           riskRule: verdict.rule,
-          // Non-null means a subagent made this call, which the card shows so
-          // a person can tell delegated work from the main thread.
-          agentId: msg.parent_tool_use_id,
+          // Non-null means a helper made this call, which the card shows so
+          // a person can tell delegated work from the main thread — by the
+          // helper's name, where it is known.
+          agentId: parent,
+          ...(parent !== null ? { helper } : {}),
         })
       }
       return out
@@ -291,11 +386,20 @@ export function mapSdkMessage(msg: SDKMessage, ctx: MapContext): ChatEventBody[]
       for (const block of blocks) {
         if (block?.type !== 'tool_result') continue
         const [detail, detailTruncated] = truncateJson(block.content ?? null, WIRE_BUDGET_BYTES)
+        const ok = block.is_error !== true
+        // A helper's report, handed back as its `Agent` call's result. Its
+        // first line is the CLI's own preamble ("[Subagent hand-back] …"),
+        // which says nothing to a person; the report is in the card's detail,
+        // and the main agent's next message says what it found.
+        const handedBack =
+          ok && msg.parent_tool_use_id === null && block.tool_use_id
+            ? ctx.helperCalls?.get(block.tool_use_id)
+            : undefined
         out.push({
           kind: 'tool_result',
           toolUseId: block.tool_use_id ?? '',
-          ok: block.is_error !== true,
-          summary: summarise(block.content),
+          ok,
+          summary: handedBack ? handedBackSummary(handedBack, block.content) : summarise(block.content),
           detail,
           detailTruncated,
           // The SDK does not report per-tool duration on this frame; the turn

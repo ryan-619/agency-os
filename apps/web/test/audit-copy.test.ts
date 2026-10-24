@@ -150,8 +150,14 @@ const WRITTEN: Readonly<Record<string, Record<string, unknown>>> = {
   'agent.update_deal': { domain: 'rentman.io', dealId: SUBJECT, stage: 'meeting', moved: 'advanced', turnId: SUBJECT },
   'agent.book_meeting': { domain: 'rentman.io', meetingId: SUBJECT, startsAt: '2026-09-25T14:00:00.000Z', timeZone: 'Europe/London' },
   'agent.queue_touch': { domain: 'rentman.io', channel: 'email', touchId: SUBJECT, turnId: SUBJECT },
-  'agent.tool_pre': { toolName: 'queue_touch', toolUseId: 't1', risk: 'high', rule: 'ask', turnId: SUBJECT },
+  // `agentId`/`agentType` are the hook's, null on chat's own calls; a call made
+  // inside a helper (2026-10-23) also carries `helper`, its slug, on the pre,
+  // allow and refused rows.
+  'agent.tool_pre': {
+    toolName: 'queue_touch', toolUseId: 't1', risk: 'high', rule: 'ask', agentId: null, agentType: null, turnId: SUBJECT,
+  },
   'agent.tool_post': { toolName: 'queue_touch', toolUseId: 't1', turnId: SUBJECT },
+  // Handing a helper a job writes `{ toolName: 'Agent', rule: 'delegation', helper, chars }` (DELEGATION below).
   'agent.tool_allow': { toolName: 'get_icp', toolUseId: 't1', risk: 'low', rule: 'allow', turnId: SUBJECT },
   'agent.tool_refused': { toolName: 'Bash', toolUseId: 't1', risk: 'high', rule: 'unknown_tool', turnId: SUBJECT },
   'approval.requested': { approvalId: SUBJECT, toolName: 'queue_touch', risk: 'high', toolUseId: 't1', turnId: SUBJECT },
@@ -161,6 +167,8 @@ const WRITTEN: Readonly<Record<string, Record<string, unknown>>> = {
   'approval.cancelled': { toolName: 'queue_touch', turnId: SUBJECT, why: 'the turn ended first' },
   'approval.orphaned_by_worker_restart': { toolName: 'queue_touch' },
   'turn.interrupted_by_worker_restart': { turnId: SUBJECT },
+  // Settings → Agents' recommended helpers (2026-10-23) add `recommended: true`,
+  // and an update to the recommended version `changed` (field names).
   'agent.created': { slug: 'researcher', model: 'claude-haiku-4-5', tools: ['get_icp'] },
   'agent.updated': { slug: 'researcher', model: 'claude-haiku-4-5', tools: ['get_icp'] },
   'agent.deleted': { slug: 'researcher' },
@@ -731,6 +739,58 @@ describe('sentenceFor', () => {
     )
     expect(say('agent.tool_allow', { toolName: 'mcp__tavily__tavily_search', toolUseId: 't1', risk: 'high', rule: 'connector_read' })).toBe(
       'ran mcp__tavily__tavily_search without asking — a research connector that only searches and reads, which an owner set to run without asking',
+    )
+  })
+
+  it('says a helper was handed a task at once, and which helper a call was made inside (2026-10-23)', () => {
+    const say = (a: string, d: unknown) => sentenceFor(line(a, d, { actor: 'agent' }), lookups)
+    const DELEGATION = { toolName: 'Agent', toolUseId: 't1', risk: 'medium', tier: 'medium', rule: 'delegation', helper: 'researcher', chars: 412 }
+    expect(say('agent.tool_allow', DELEGATION)).toBe(
+      'handed a task to the researcher helper — it runs at once, and every tool it uses is checked on its own',
+    )
+    // The prompt's words are never on the row, and a helper in no slug shape names nobody.
+    expect(say('agent.tool_allow', { ...DELEGATION, helper: 'Not A Slug!' })).toBe(
+      'handed a task to a helper — it runs at once, and every tool it uses is checked on its own',
+    )
+    const inside = { toolName: 'mcp__agency__get_company', toolUseId: 't2', risk: 'low', rule: 'read_only', agentId: 'a02', agentType: 'researcher', helper: 'researcher' }
+    expect(say('agent.tool_pre', inside)).toBe('was about to call mcp__agency__get_company (low risk, inside the researcher helper)')
+    expect(say('agent.tool_allow', inside)).toBe('ran mcp__agency__get_company (inside the researcher helper) without asking — it is low risk')
+    expect(say('agent.tool_refused', { ...inside, risk: 'high', rule: 'connector_refused', toolName: 'mcp__exa__search' })).toBe(
+      'was refused mcp__exa__search (high risk, inside the researcher helper) by the rule connector_refused',
+    )
+    // A job the gate would not hand over: one for a helper this chat does not
+    // have, and the others, whose `helper` may be either end of the hand-over.
+    const refused = { toolName: 'Agent', toolUseId: 't3', risk: 'medium', rule: 'delegation' }
+    expect(say('agent.tool_refused', { ...refused, known: false })).toBe(
+      "was refused handing a task to a helper (medium risk): it named none of this chat's helpers",
+    )
+    expect(say('agent.tool_refused', { ...refused, helper: 'researcher' })).toBe(
+      'was refused handing a task to a helper (medium risk) by the rule delegation',
+    )
+    // A fourth while three were working (review, 2026-10-23).
+    expect(say('agent.tool_refused', { ...refused, helper: 'researcher', atCapacity: true })).toBe(
+      'was refused handing a task to a helper (medium risk): three helpers were already working, the most there may be at once',
+    )
+    // A row from before `helper` names the helper by the hook's own `agentType`.
+    const { helper: _helper, ...hookOnly } = inside
+    expect(say('agent.tool_pre', hookOnly)).toBe('was about to call mcp__agency__get_company (low risk, inside the researcher helper)')
+    // Chat's own calls read as they always did.
+    expect(say('agent.tool_pre', WRITTEN['agent.tool_pre'])).toBe('was about to call queue_touch (high risk)')
+    expect(say('agent.tool_refused', WRITTEN['agent.tool_refused'])).toBe('was refused Bash (high risk) by the rule unknown_tool')
+    expect(say('approval.requested', { ...WRITTEN['approval.requested'], helper: 'closer' })).toBe(
+      'asked a person to approve queue_touch (high risk, inside the closer helper)',
+    )
+  })
+
+  it('says when a helper was added or put back as the recommended version (2026-10-23)', () => {
+    const say = (a: string, d: unknown) => sentenceFor(line(a, d), lookups)
+    expect(say('agent.created', WRITTEN['agent.created'])).toBe('created the subagent “researcher”')
+    expect(say('agent.created', { ...WRITTEN['agent.created'], recommended: true })).toBe(
+      'added the recommended version of the subagent “researcher”',
+    )
+    expect(say('agent.updated', WRITTEN['agent.updated'])).toBe('updated the subagent “researcher”')
+    expect(say('agent.updated', { ...WRITTEN['agent.updated'], recommended: true, changed: ['instructions', 'tools'] })).toBe(
+      'updated the subagent “researcher” to the recommended version',
     )
   })
 
