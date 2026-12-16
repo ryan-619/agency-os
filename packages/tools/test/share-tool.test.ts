@@ -12,7 +12,13 @@ import * as schema from '@agency/db/schema'
 import { migratedDb, type TestDb } from '../../db/test/helpers.js'
 import { createShareLink, type ToolContext, type ToolOutcome } from '../src/index.js'
 
-const NOW = new Date('2026-10-08T09:00:00.000Z')
+// The clock follows the real one: the database stamps `created_at` itself, and
+// a link expiring 30 days after a fixed NOW is refused by
+// share_links_expires_after_created once the real date passes it — which is
+// how this file started failing on 2026-11-08.
+const NOW = new Date(Math.floor(Date.now() / 86_400_000) * 86_400_000 + 9 * 3_600_000)
+const LISTING_READ = new Date(NOW.getTime() - 86_400_000)
+const EXPIRES_ON = new Date(NOW.getTime() + 30 * 86_400_000).toISOString().slice(0, 10)
 
 describe('create_share_link', () => {
   let test: TestDb
@@ -31,9 +37,9 @@ describe('create_share_link', () => {
     await db.insert(schema.companies).values([
       {
         orgId, domain: 'kumar-dental-ab12.nosite.invalid', name: 'Kumar Dental', source: 'google_maps', googlePlaceId: 'ChIJk',
-        googleCategory: 'dentist', listingCheckedAt: new Date('2026-10-07T00:00:00Z'),
+        googleCategory: 'dentist', listingCheckedAt: LISTING_READ,
       },
-      { orgId, domain: 'sharmaoptics.in', name: 'Sharma Optics', googlePlaceId: 'ChIJs', listingCheckedAt: new Date('2026-10-07T00:00:00Z') },
+      { orgId, domain: 'sharmaoptics.in', name: 'Sharma Optics', googlePlaceId: 'ChIJs', listingCheckedAt: LISTING_READ },
       { orgId, domain: 'rentman.io', name: 'Rentman' },
     ])
   }, 30_000)
@@ -63,7 +69,7 @@ describe('create_share_link', () => {
 
   it('makes an audit page link, prints it in full, says nothing was sent, and stores only its hash', async () => {
     const summary = summaryOf(await run({ domain: 'kumar-dental-ab12.nosite.invalid', kind: 'report' }))
-    expect(summary).toMatch(/^Made the audit page link for Kumar Dental, open until 2026-11-07:/)
+    expect(summary.startsWith(`Made the audit page link for Kumar Dental, open until ${EXPIRES_ON}:`)).toBe(true)
     const url = summary.match(/https:\/\/myagencyos\.in\/r\/([A-Za-z0-9_-]{43})/)
     expect(url).not.toBeNull()
     expect(summary).toContain('Nothing was sent.')
