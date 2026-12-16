@@ -18,6 +18,7 @@ import type { McpServerConfig, Options } from '@anthropic-ai/claude-agent-sdk'
 import type { ChatEvent, ChatEventBody, TurnEndReason } from '@agency/core'
 import { openQuery } from '../runtime/open-query.js'
 import { mapSdkMessage, type MapContext } from './map-sdk.js'
+import { isLostTranscript, sdkFailureFields } from './sdk-failure.js'
 
 export interface TurnDeps {
   readonly orgId: string
@@ -274,24 +275,52 @@ export function startTurn(deps: TurnDeps, req: TurnRequest): RunningTurn {
 
       emit({ kind: 'turn_started', userMessageId: randomUUID() })
 
-      const messages = openQuery({ prompt: req.text, options: req.options, mcpServers: req.mcpServers, log: deps.log })
-      for await (const message of messages) {
-        for (const body of mapSdkMessage(message, mapCtx)) {
-          if (body.kind === 'error') explained = true
-          if (body.kind === 'turn_finished') {
-            // Held back: the finish is emitted once, in the finally, so every
-            // exit path produces exactly one and the browser has a single
-            // thing to wait for.
-            reason = body.reason
-            sdkSessionId = body.sdkSessionId
+      // A thread resumes the CLI's own transcript of it (§5.3). When that
+      // transcript is gone — on 2026-12-16 the Mac's copies had been deleted
+      // with the CLI binary itself — the CLI answers "No conversation found
+      // with session ID" before any model request, and every later message in
+      // the thread failed the same way. So a resume the CLI cannot find is
+      // asked again ONCE as a fresh conversation, only when nothing has been
+      // shown yet; the new session id is stored as the thread's handle.
+      let options = req.options
+      let freshAfterLostTranscript = false
+      for (;;) {
+        let shown = false
+        try {
+          const messages = openQuery({ prompt: req.text, options, mcpServers: req.mcpServers, log: deps.log })
+          for await (const message of messages) {
+            for (const body of mapSdkMessage(message, mapCtx)) {
+              if (body.kind !== 'cost' && body.kind !== 'turn_finished') shown = true
+              if (body.kind === 'error') explained = true
+              if (body.kind === 'turn_finished') {
+                // Held back: the finish is emitted once, in the finally, so every
+                // exit path produces exactly one and the browser has a single
+                // thing to wait for.
+                reason = body.reason
+                sdkSessionId = body.sdkSessionId
+                continue
+              }
+              if (body.kind === 'cost') {
+                costSeenUsd += Number.parseFloat(body.turnCostUsd)
+              }
+              if (body.kind === 'tool_call' && body.toolUseId) unanswered.add(body.toolUseId)
+              if (body.kind === 'tool_result') unanswered.delete(body.toolUseId)
+              emit(body)
+            }
+          }
+          break
+        } catch (err) {
+          if (
+            !freshAfterLostTranscript && options.resume !== undefined && !shown &&
+            !req.abort.signal.aborted && isLostTranscript(err)
+          ) {
+            freshAfterLostTranscript = true
+            deps.log.warn('this thread’s saved conversation is gone; starting it afresh', { turnId: deps.turnId })
+            const { resume: _lost, ...rest } = options
+            options = rest
             continue
           }
-          if (body.kind === 'cost') {
-            costSeenUsd += Number.parseFloat(body.turnCostUsd)
-          }
-          if (body.kind === 'tool_call' && body.toolUseId) unanswered.add(body.toolUseId)
-          if (body.kind === 'tool_result') unanswered.delete(body.toolUseId)
-          emit(body)
+          throw err
         }
       }
     } catch (err) {
@@ -301,7 +330,7 @@ export function startTurn(deps: TurnDeps, req: TurnRequest): RunningTurn {
         reason = 'error'
         deps.log.error('turn failed', {
           turnId: deps.turnId,
-          error: err instanceof Error ? err.name : 'UnknownError',
+          ...sdkFailureFields(err),
           alreadyExplained: explained,
         })
         if (!explained) {

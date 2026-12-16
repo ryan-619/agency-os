@@ -369,6 +369,13 @@ never an instruction. The four are rewritten for a full-service agency, and
 Settings → Agents offers a live database their recommended versions. A
 review the same day found fourteen faults, all fixed before it shipped.
 
+**Then formatted chat answers (2026-10-24), on no migration** (§2,
+"Formatted chat answers"): the agent's words in chat are rendered as
+GitHub-flavoured Markdown — tables above all, which showed as rows of pipes —
+with no raw HTML, no image, and a link only to the web, a mail client or a
+page of this app; and the prompt's ANSWER FORMAT says when a table earns its
+place, and that a cell nobody showed the model reads "not known".
+
 **For now the agency runs the worker on the operator's own machine**
 (`./tools/run-worker.sh`, DEPLOYING.md "Running the worker on your own
 machine"), which needs no public address, because everything but chat is
@@ -1692,6 +1699,117 @@ off on a server nor those left out at boot, so it marks fewer helpers than
 the worker skips; a helper stopped at its step limit costs up to the turn's
 steps on its own, times three. No migration: restart the worker on this
 code, and the web deploy brings the pills and the buttons.
+
+### Formatted chat answers (2026-10-24)
+
+**The agent's words are Markdown; the person's stay as typed.** The
+operator asked for answers "in better format like tabular or something
+better", and `TextView` (`components/chat/panel.tsx`) printed every message
+as plain text, so a table the model wrote was rows of pipes. An agent
+message now goes through `ChatMarkdown` (`components/chat/markdown.tsx`):
+`react-markdown` 10.1.0 with `remark-gfm` 4.0.1 and `remark-breaks` 4.0.0,
+exact pins in `apps/web` only (published March 2025, February 2025 and
+September 2023; the lockfile gains their unified/micromark tree, 100
+packages, and three packages already in it — `@types/react`, `csstype`,
+`@types/estree` — lose their dev-only mark, react-markdown's types needing
+them). It renders headings (moved down to
+h3–h6, the page has its h1), emphasis, strikethrough, inline and fenced
+code, lists and task lists, quotes, rules, links, footnotes and TABLES; a
+single newline is a line break, as it was in the plain bubble. The person's
+own messages are untouched.
+
+**What never renders, and why.** The words come from a model that reads
+strangers' pages and replies. **No raw HTML**: react-markdown turns an HTML
+node into its text unless a rehype plugin says otherwise, and none is
+passed — `<script>` reads `<script>`. **No image**: an `<img>` fetches its
+address as soon as it is drawn — and React 19 adds a `<link rel="preload">`
+for it before that (measured) — so a planted URL would learn who read the
+answer and when; an image is its alt text ("Image: logo"), linked only
+where its address would pass as a link. **A link only where `safeHref`
+allows it** (`lib/safe-href.ts`, pure, client-safe): `https:`/`http:` on a
+named host with no userinfo (`https://myagencyos.in@evil.example` reads as
+ours), opened in a new tab with `rel="noopener noreferrer nofollow"` and a
+↗; `mailto:`, handed to the mail client with no new tab, which it would
+leave blank; and a path of this app beginning with ONE `/`, opened by
+next/link in the same tab (`prefetch={false}`) — never `//host`, and never
+`/api/…`, however spelled (`/x/%2e%2e/api/…`), because a GET to an API
+route with the person's cookie is not a page they read. Every other scheme
+(`javascript:`, `data:`, `vbscript:`, `file:`, `blob:`, `tel:`…), a
+relative or `#` address, and any address carrying a control, format, space
+or backslash character — a browser strips a tab from `java\tscript:` and
+reads `\` as `/` — shows as its words with no link. The check runs twice:
+as react-markdown's `urlTransform`, which strips a refused address before
+any component sees it, and in the link, which decides how a kept one
+opens. And only the elements GFM produces are made (`MARKDOWN_ELEMENTS`);
+anything else is unwrapped to its children.
+
+**Streaming, the look and the scroll.** The whole text is parsed again as
+each piece arrives; a half-written table is paragraph text until its
+delimiter row is whole and an unclosed fence runs to the end, so no prefix
+throws, and the test renders every prefix of an answer. The caret is the
+last child and sits at the end of the last paragraph
+(`.md-streaming > p:nth-last-child(2)`). `ChatMarkdown` is memoised on the
+text, so a finished answer is not parsed again while a later one streams.
+`globals.css`'s "Formatted chat answers" block is tokens only, light and
+dark alike: a header row, borders, row stripes, GFM's column alignment as
+written, and a table in a box that scrolls sideways — a cell breaks only
+between words with a floor of 5.5em, because the bubble's `word-break:
+break-word` spelled a domain down a column a few letters a line on a phone;
+measured in a 360 px bubble, the box scrolls and the page does not widen.
+Code blocks scroll too. And the scroll-reveal (`motion-root.tsx`) skips
+anything inside `.chat-log` (`OWN_SCROLLER_SELECTOR`): a table is in
+`REVEAL_SELECTOR`, and one hidden in the log until the WINDOW reached it —
+the log scrolls on its own — would have stayed hidden.
+
+**The prompt.** `ANSWER_FORMAT_SECTION` (`apps/agent/src/runtime/options.ts`)
+closes the main prompt, so the morning brief reads it too: open with the
+answer in a sentence or two; a Markdown table whenever three or more
+companies, people, drafts, tasks or deals share the same facts — short
+columns, about six at most, a few words a cell — and none for one or two;
+"not known" in a cell nothing showed, because TRUE DATA ONLY holds in a
+table; bullets for steps and options; bold for the one fact that matters;
+records linked by this app's paths (`/companies/<its domain>`, `/contacts`,
+`/approvals`, `/inbox`, `/tasks`, `/pipeline`) from a domain a tool gave,
+never an invented id or address; no image or HTML; never a tool's raw
+output. It names no tool. HOW TO ANSWER's old "use a table only to compare
+several things side by side" is gone. `morningBriefPrompt` asks for the
+tasks due today and the three targets as tables, each company linked to its
+page, and no table under three rows.
+`apps/web/test/chat-markdown.test.ts`, `apps/agent/test/options.test.ts`
+and `packages/core/test/morning-brief.test.ts`.
+
+**Stated residuals.** A link's words are the model's, so `[your
+dashboard](https://evil.example)` reads as one — the ↗ and the browser's
+own status line say where it goes, and nothing opens without a click; an
+external link may still point at the person's own network (a router's
+page), as any link on the web may; a footnote's reference and back-link
+are words, not in-page links (`#` is refused), and two answers with
+footnotes repeat the id `footnote-label`; `/approvals`, the approval card
+and every other screen still show text as text; and a long answer is
+parsed once per streamed piece — linear in the answer, so quadratic only
+over one answer's own length.
+
+### When a thread's history is gone (2026-12-16)
+
+**Every chat turn failed, with nothing in the log but `"error":"Error"`.**
+Two causes, one after the other. The CLI binary the SDK bundles
+(`node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude`) had been
+deleted from the Mac on 2026-12-15 — restored from the registry's tarball,
+its sha512 checked against the lockfile — and then every message in an older
+thread answered "No conversation found with session ID": a thread resumes
+the CLI's own transcript of it (§5.3), and Claude Code deletes transcripts
+after `cleanupPeriodDays` (30 by default). So `startTurn` now asks a resume
+the CLI cannot find (`isLostTranscript`) again ONCE as a fresh conversation,
+only while nothing has been shown, and stores the new session id as the
+thread's handle; the thread works again and the model no longer remembers
+what was said in it before. And a failed turn now logs why
+(`sdkFailureFields`, `apps/agent/src/chat/sdk-failure.ts`): the SDK error's
+`errorClass`, `exitCode` and `telemetryMessage`, and the CLI's result text
+and stderr tail with every URL, bearer, key-shaped and token-shaped run and
+email blanked, bounded at 400 characters — never the raw message (§2.3).
+`./tools/run-worker.sh` waits 60 s for the ngrok tunnel, where it waited 20:
+on a slow connection the session took 15 s to establish and chat came up
+off. `apps/agent/test/turn-lost-transcript.test.ts`.
 
 ### The opportunity finder (0022, 2026-10-08)
 

@@ -1009,7 +1009,7 @@ if [ -n "${CHAT_URL:-}" ]; then
     # that has not exited proves nothing: ngrok that cannot reach or sign in
     # to its edge retries for ever, and "the live site reaches this Mac"
     # would be false while the worker was handed the key (review round 15).
-    for _ in $(seq 1 "${AGENCY_TUNNEL_WAIT_SECONDS:-20}"); do
+    for _ in $(seq 1 "${AGENCY_TUNNEL_WAIT_SECONDS:-60}"); do
       kill -0 "$NGROK_PID" 2>/dev/null || break
       if awk -v want="url=$CHAT_URL" \
         '/lvl=info/ { for (i = 1; i <= NF; i++) if ($i == want) found = 1 } END { exit !found }' "$NGROK_LOG"; then

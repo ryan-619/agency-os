@@ -671,7 +671,7 @@ terminates TLS at its edge, so ngrok's service receives the bearer and every
 chat exchange in the clear on its way to your Mac — a third party carrying
 lead data, which is the price of a free tunnel. Chat is reported ON only
 once ngrok's own log says the tunnel on YOUR domain started (it waits up to
-20 seconds); ngrok that cannot reach or sign in to its edge retries forever
+60 seconds; a slow connection took 15 s on 2026-12-16); ngrok that cannot reach or sign in to its edge retries forever
 without exiting, and is then stopped, chat stays off, the summary says why
 and shows ngrok's last lines, and the worker is handed no key — with chat off
 it never is. A small watcher stops ngrok within two seconds of the worker
