@@ -286,6 +286,16 @@ export function startTurn(deps: TurnDeps, req: TurnRequest): RunningTurn {
       let freshAfterLostTranscript = false
       for (;;) {
         let shown = false
+        // Each attempt gets its own controller, which Stop and the wall clock
+        // (req.abort) abort. The SDK aborts the controller it was handed when
+        // it closes its transport, so handing it req.abort's own spent the
+        // turn's: a retry after a lost transcript started already aborted and
+        // ended as "Stopped" (2026-12-16), and Stop did nothing afterwards.
+        const attempt = new AbortController()
+        const relay = (): void => attempt.abort()
+        if (req.abort.signal.aborted) attempt.abort()
+        else req.abort.signal.addEventListener('abort', relay, { once: true })
+        options = { ...options, abortController: attempt }
         try {
           const messages = openQuery({ prompt: req.text, options, mcpServers: req.mcpServers, log: deps.log })
           for await (const message of messages) {
@@ -321,6 +331,8 @@ export function startTurn(deps: TurnDeps, req: TurnRequest): RunningTurn {
             continue
           }
           throw err
+        } finally {
+          req.abort.signal.removeEventListener('abort', relay)
         }
       }
     } catch (err) {

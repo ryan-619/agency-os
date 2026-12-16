@@ -65,6 +65,65 @@ describe('a thread whose saved conversation is gone', () => {
     expect(warn).toHaveBeenCalledWith('this thread’s saved conversation is gone; starting it afresh', expect.anything())
   })
 
+  it('survives the SDK aborting the controller it was handed, and Stop still reaches the retry', async () => {
+    const seen: AbortController[] = []
+    vi.resetModules()
+    vi.doMock('@anthropic-ai/claude-agent-sdk', () => ({
+      query: ({ options }: { options: { abortController: AbortController } }) => {
+        seen.push(options.abortController)
+        const first = seen.length === 1
+        return (async function* () {
+          if (first) {
+            // What the SDK's transport does on close: abort what it was handed.
+            options.abortController.abort()
+            throw lost()
+          }
+          if (options.abortController.signal.aborted) throw new Error('aborted')
+          yield result
+        })()
+      },
+    }))
+    const { startTurn } = await import('../src/chat/turn.js')
+    const abort = new AbortController()
+    const events = await collect(startTurn(deps() as never, {
+      text: 'hi', options: { resume: 'gone', abortController: abort } as never, abort, timeoutMs: 5000,
+    }).events())
+    expect(seen).toHaveLength(2)
+    expect(seen[0]).not.toBe(abort)
+    expect(abort.signal.aborted).toBe(false)
+    expect(events.at(-1)).toMatchObject({ kind: 'turn_finished' })
+    expect(events.at(-1)).not.toMatchObject({ reason: 'interrupted' })
+  })
+
+  it('lets Stop reach the fresh attempt while it runs', async () => {
+    let calls = 0
+    vi.resetModules()
+    vi.doMock('@anthropic-ai/claude-agent-sdk', () => ({
+      query: ({ options }: { options: { abortController: AbortController } }) => {
+        calls += 1
+        const first = calls === 1
+        return (async function* () {
+          if (first) {
+            options.abortController.abort()
+            throw lost()
+          }
+          await new Promise<never>((_r, reject) => {
+            options.abortController.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+          })
+        })()
+      },
+    }))
+    const { startTurn } = await import('../src/chat/turn.js')
+    const abort = new AbortController()
+    const turn = startTurn(deps() as never, {
+      text: 'hi', options: { resume: 'gone', abortController: abort } as never, abort, timeoutMs: 5000,
+    })
+    setTimeout(() => abort.abort(), 50)
+    const events = await collect(turn.events())
+    expect(calls).toBe(2)
+    expect(events.at(-1)).toMatchObject({ kind: 'turn_finished', reason: 'interrupted' })
+  })
+
   it('does not retry a turn that did not resume, nor retry twice', async () => {
     let n = 0
     vi.resetModules()
