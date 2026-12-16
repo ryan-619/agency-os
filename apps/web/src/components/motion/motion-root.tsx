@@ -50,7 +50,10 @@ export const REVEAL_SELECTOR = [
 ].join(', ')
 
 /** What counts up from zero, when its whole text is one plain number. */
-export const COUNT_SELECTOR = '.main .card .n, .report-score-n, [data-count]'
+/** A box that scrolls on its own, inside which nothing is revealed on the window's scroll. */
+export const OWN_SCROLLER_SELECTOR = '.chat-log'
+
+export const COUNT_SELECTOR ='.main .card .n, .report-score-n, [data-count]'
 
 /** A page is late, not loading, after this: the bar fades rather than creep for ever. */
 const PROGRESS_GIVE_UP_MS = 15_000
@@ -74,9 +77,16 @@ function Arrivals({ onArrive }: { readonly onArrive: (at: string) => void }) {
 
 function revealOnScroll(): () => void {
   const fold = window.innerHeight * 0.95
+  // Never inside the chat log (2026-10-24): it scrolls on its own, and a table
+  // in an answer, hidden here until the WINDOW reached it, stayed hidden.
   const els = gsap.utils
     .toArray<HTMLElement>(REVEAL_SELECTOR)
-    .filter((el) => !el.parentElement?.closest(REVEAL_SELECTOR) && el.getBoundingClientRect().top > fold)
+    .filter(
+      (el) =>
+        !el.parentElement?.closest(REVEAL_SELECTOR) &&
+        !el.closest(OWN_SCROLLER_SELECTOR) &&
+        el.getBoundingClientRect().top > fold,
+    )
   if (els.length === 0) return () => {}
   for (const el of els) el.classList.add('motion-pending')
   gsap.set(els, { opacity: 0, y: 28 })

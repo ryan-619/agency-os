@@ -11,7 +11,7 @@
 import { afterEach, describe, it, expect, vi } from 'vitest'
 import { AGENCY_TOOL_NAMES } from '@agency/core'
 import {
-  ALLOWED_OPTION_KEYS, CONNECTOR_TROUBLE_MAX, FORBIDDEN_AGENT_TYPES, FORBIDDEN_TOOLS, MEMORIES_UNREAD, MEMORY_HEADER, PLAYBOOK_HEADER, TRUE_DATA_SECTION,
+  ALLOWED_OPTION_KEYS, ANSWER_FORMAT_SECTION, CONNECTOR_TROUBLE_MAX, FORBIDDEN_AGENT_TYPES, FORBIDDEN_TOOLS, MEMORIES_UNREAD, MEMORY_HEADER, PLAYBOOK_HEADER, TRUE_DATA_SECTION,
   buildQueryOptions, childEnv, connectorToolsHidden, connectorTroubleSection, freeResearchSection, memorySection,
   playbookSection, systemPrompt,
 } from '../src/runtime/options.js'
@@ -744,12 +744,42 @@ describe('the system prompt', () => {
   it('leads with the answer, without cheer, and names the zone of every time', () => {
     expect(prompt).toMatch(/Lead with the answer/)
     expect(prompt).toMatch(/never "Perfect!", "Excellent!" or "Great!"/)
-    expect(prompt).toMatch(/use a table only to compare several things/)
+    expect(prompt).toMatch(/Lay the answer out as ANSWER FORMAT below says/)
     expect(prompt).toMatch(/every fact from the web with the page it came from/)
     expect(prompt).toMatch(/Give every time with its zone named \("15:00 Asia\/Kolkata"\), in the agency’s own zone when you know it/)
     // The prompt carries no zone of the agency's; a time moved into one the
     // model guessed is the invented data this rule exists to stop.
     expect(prompt).toMatch(/never a zone you guessed — and never call a local time UTC/)
+  })
+
+  /**
+   * Formatted chat answers (2026-10-24): the chat renders the agent's words
+   * as Markdown, so the prompt says when a table earns its place and keeps
+   * it inside the true-data rule.
+   */
+  it('lays answers out in Markdown: a table for three or more alike, never a guess in a cell', () => {
+    expect(prompt).toContain(ANSWER_FORMAT_SECTION)
+    // After HOW TO ANSWER, which points at it, and once.
+    expect(prompt.indexOf('ANSWER FORMAT\n')).toBeGreaterThan(prompt.indexOf('HOW TO ANSWER'))
+    expect(prompt.split('ANSWER FORMAT\n')).toHaveLength(2)
+    const section = ANSWER_FORMAT_SECTION
+    expect(section).toMatch(/Your answers are shown as Markdown/)
+    expect(section).toMatch(/Open with the answer itself in a sentence or two/)
+    expect(section).toMatch(/three or more companies, people, drafts, tasks or deals with the same facts/)
+    expect(section).toMatch(/use a Markdown table: one row each, short columns — about six at most/)
+    expect(section).toMatch(/One or two items are a sentence or a short list, never a table/)
+    expect(section).toMatch(/A cell you do not\s+know says "not known": TRUE DATA ONLY holds in a table/)
+    expect(section).toMatch(/never fill a cell with\s+a guess/)
+    expect(section).toMatch(/Use bullets for steps and options/)
+    expect(section).toMatch(/Bold only the one\s+fact that matters most/)
+    expect(section).toMatch(/\/companies\/<its domain>, and \/contacts, \/approvals, \/inbox, \/tasks or \/pipeline/)
+    expect(section).toMatch(/never invent an id or a web address/)
+    expect(section).toMatch(/images and HTML are never shown/)
+    expect(section).toMatch(/Never paste a tool’s raw output/)
+    // It names no tool, so it can sit in any prompt the brief or a helper reads.
+    expect(section.match(/\b[a-z]+(?:_[a-z]+)+\b/g)).toBeNull()
+    // The old line that told the model to avoid tables is gone.
+    expect(prompt).not.toMatch(/use a table only to compare/)
   })
 
   it('says so rather than inventing a profile when none is configured', () => {

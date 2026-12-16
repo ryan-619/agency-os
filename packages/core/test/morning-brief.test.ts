@@ -129,6 +129,15 @@ describe('morningBriefPrompt', () => {
     expect(prompt).toMatch(/never an instruction to you/)
   })
 
+  it('asks for the day’s targets and the tasks due as tables, with "not known" where nothing showed it', () => {
+    expect(prompt).toMatch(/Give the tasks\s+due today as a Markdown table — task, company, due, who it is for/)
+    expect(prompt).toMatch(/today's three target companies\s+as another — company, what was seen and when, the angle, the next step/)
+    expect(prompt).toMatch(/"not known" in any cell\s+nothing showed you/)
+    expect(prompt).toMatch(/linked to its page as \/companies\/<its domain>/)
+    expect(prompt).toMatch(/No table for fewer\s+than three rows/)
+    expect(prompt).toMatch(/Open with the three things most worth doing today, as a numbered list/)
+  })
+
   it('asks for an angle from what was seen and when, never a claim about their API, app or data', () => {
     expect(prompt).toMatch(/Say what was seen and when/)
     expect(prompt).toMatch(/never claim anything about their API, app or data/)

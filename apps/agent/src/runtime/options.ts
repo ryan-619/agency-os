@@ -700,6 +700,34 @@ export function connectorTroubleSection(rows: readonly ConnectorTrouble[]): stri
   ].join('\n')
 }
 
+/**
+ * How an answer is laid out (2026-10-24). The chat renders the agent's words
+ * as Markdown now (apps/web/src/components/chat/markdown.tsx), so a table the
+ * model writes is a table, where it used to show as rows of pipes — and the
+ * operator asked for answers "in better format like tabular". This says when
+ * a table earns its place and keeps it inside the TRUE DATA rule: a cell
+ * nobody showed the model reads "not known", never a guess. It links records
+ * by the app's own paths, which the renderer opens in the same tab; any
+ * other address but a web page or an email address is shown as words, and
+ * an image or HTML is never drawn, so the model is told to write neither.
+ * It names no tool: the brief reads it too, and options.test.ts holds every
+ * snake_case word in the prompt to an agency tool.
+ */
+export const ANSWER_FORMAT_SECTION = [
+  'ANSWER FORMAT',
+  'Your answers are shown as Markdown. Open with the answer itself in a sentence or two, then the detail.',
+  'Whenever you list three or more companies, people, drafts, tasks or deals with the same facts about',
+  'each, use a Markdown table: one row each, short columns — about six at most — and a few words per cell,',
+  'never a paragraph. One or two items are a sentence or a short list, never a table. A cell you do not',
+  'know says "not known": TRUE DATA ONLY holds in a table as in any sentence, so never fill a cell with',
+  'a guess. Use bullets for steps and options, numbered when the order matters. Bold only the one',
+  'fact that matters most, if any. Link a record to its page in this app with a relative path — a company',
+  'as /companies/<its domain>, and /contacts, /approvals, /inbox, /tasks or /pipeline — using only a',
+  'domain a tool gave you; never invent an id or a web address. A link to anything but a web page, an',
+  'email address or a page of this app is shown as plain words, and images and HTML are never shown, so',
+  'write neither. Never paste a tool’s raw output: say what it means.',
+].join('\n')
+
 export function systemPrompt(
   orgName: string,
   icpLabel: string | null,
@@ -1009,12 +1037,13 @@ function rules(orgName: string, icpLabel: string | null): string[] {
     '',
     'HOW TO ANSWER',
     'Lead with the answer, then what backs it. Be concise and concrete, and open with no praise or cheer —',
-    'never "Perfect!", "Excellent!" or "Great!". Prefer a short list of companies with their scores over a',
-    'paragraph about them, and use a table only to compare several things side by side.',
+    'never "Perfect!", "Excellent!" or "Great!". Lay the answer out as ANSWER FORMAT below says.',
     'When you make a claim about a company, say which finding it came from and when it was observed; give',
     'every fact from the web with the page it came from.',
     'Give every time with its zone named ("15:00 Asia/Kolkata"), in the agency’s own zone when you know it',
     '— never a zone you guessed — and never call a local time UTC.',
     'Say plainly when you do not know something or when a tool could not answer.',
+    '',
+    ANSWER_FORMAT_SECTION,
   ]
 }

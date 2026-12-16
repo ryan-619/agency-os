@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApprovalReadingView } from './approval-reading'
+import { ChatMarkdown } from './markdown'
 import { When } from '@/components/when'
 import {
   emptyChat, parseFrame, reduceChat, withUserMessage,
@@ -402,11 +403,23 @@ function BlockView({
   return <NoticeView block={block} />
 }
 
+/**
+ * The person's words are shown exactly as typed; the agent's are Markdown
+ * (2026-10-24), rendered by `ChatMarkdown`, which follows only the links
+ * `safeHref` allows and draws no image and no HTML.
+ */
 function TextView({ block }: { block: TextBlock }) {
+  if (block.role === 'user') {
+    return (
+      <div className="msg msg-user">
+        {block.text}
+        {block.streaming ? <span className="caret" /> : null}
+      </div>
+    )
+  }
   return (
-    <div className={block.role === 'user' ? 'msg msg-user' : 'msg msg-agent'}>
-      {block.text}
-      {block.streaming ? <span className="caret" /> : null}
+    <div className="msg msg-agent">
+      <ChatMarkdown text={block.text} streaming={block.streaming} />
     </div>
   )
 }

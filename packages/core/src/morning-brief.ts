@@ -142,8 +142,12 @@ export function morningBriefPrompt(input: {
     '   a scan reads their homepage from the outside, so never claim anything about their API, app or data,',
     '   and never state a harm as fact.',
     '',
-    'Then write the brief. Open with the three things most worth doing today. Then the replies waiting,',
-    'the pipeline items, what was re-scanned, what the night shift found, and the three companies with their angles. Short and',
-    'concrete, with company names. End with the next steps that need a person, such as drafting openers.',
+    'Then write the brief. Open with the three things most worth doing today, as a numbered list. Then the',
+    'replies waiting, the pipeline items, what was re-scanned and what the night shift found. Give the tasks',
+    'due today as a Markdown table — task, company, due, who it is for — and today\'s three target companies',
+    'as another — company, what was seen and when, the angle, the next step — with "not known" in any cell',
+    'nothing showed you, and each company linked to its page as /companies/<its domain>. No table for fewer',
+    'than three rows: say them in a sentence. Short and concrete, with company names. End with the next',
+    'steps that need a person, such as drafting openers.',
   ].join('\n')
 }
