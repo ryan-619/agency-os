@@ -19,7 +19,7 @@
  * a request sent somewhere nobody chose.
  */
 import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from 'node:crypto'
-import { and, eq } from 'drizzle-orm'
+import { and, desc, eq } from 'drizzle-orm'
 import * as schema from './schema.js'
 import type { AgencyDb } from './repository.js'
 
@@ -186,6 +186,42 @@ export async function revealSecret(
     )
   }
   return decrypt(row.ciphertext, key)
+}
+
+/**
+ * Does this master key open what the org already stores? A yes or a no, and
+ * never the value.
+ *
+ * `./tools/run-worker.sh --connectors` (2026-10-16) stores keys with the
+ * SECRETS_KEY saved on the operator's Mac, and the web app stores them with
+ * the one Vercel holds. A different value on each side makes credentials only
+ * one of them can read, and nothing says so until a turn skips the connector.
+ * So, before it stores anything, it asks this of the org's newest credential
+ * under the current key version: `opens`, `refused` — a different key — or
+ * `nothing_stored`, which proves nothing either way. The plaintext a
+ * successful decrypt produces is dropped on the spot: it is not returned,
+ * assigned, logged or compared, which is what keeps this a check and not a
+ * second `revealSecret`.
+ */
+export async function secretsKeyOpensStored(
+  db: AgencyDb,
+  orgId: string,
+  key: Buffer,
+): Promise<'opens' | 'refused' | 'nothing_stored'> {
+  const rows = await db
+    .select({ ciphertext: schema.secrets.ciphertext })
+    .from(schema.secrets)
+    .where(and(eq(schema.secrets.orgId, orgId), eq(schema.secrets.keyVersion, CURRENT_KEY_VERSION)))
+    .orderBy(desc(schema.secrets.createdAt), desc(schema.secrets.id))
+    .limit(1)
+  const row = rows[0]
+  if (!row) return 'nothing_stored'
+  try {
+    void decrypt(row.ciphertext, key)
+    return 'opens'
+  } catch {
+    return 'refused'
+  }
 }
 
 /**

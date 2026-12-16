@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import type { MigrationDriver } from './migrator.js'
 import { SEED_DIR } from './paths.js'
 import { parseCompanySeeds } from './csv.js'
+import { recommendedAgentsFrom } from './agents.js'
 
 export { parseCompanySeeds }
 
@@ -34,17 +35,6 @@ export interface SeedResult {
   createdOrg: boolean
   createdOwner: boolean
   createdIcp: boolean
-}
-
-/** One row of `agent_defs`, as the seed file carries it. */
-interface AgentSeed {
-  slug: string
-  name: string
-  description: string
-  system_prompt: string
-  tools: string[]
-  model: string | null
-  enabled: boolean
 }
 
 /**
@@ -153,7 +143,8 @@ async function seedInTransaction(
     throw new Error(
       `${email} already exists in a different organisation (${existing.org_id}), but the seed ` +
         `resolved "${opts.orgName}" to ${orgId}. Point SEED_ORG_NAME at the existing ` +
-        `organisation, or use a different owner address.`,
+        `organisation — it may have been renamed in Settings since it was seeded — or use a ` +
+        `different owner address.`,
     )
   }
   let ownerUserId = existing?.id
@@ -218,17 +209,30 @@ async function seedInTransaction(
   // exist as editable rows from the first boot rather than as a later data
   // migration — Settings → Agents in Phase 3 edits these.
   //
-  // Two are seeded DISABLED. `prospector` has no sourcing connector to work
-  // with until Phase 3, and `closer` drafts outbound messages, which belongs
-  // with Phase 4's single send path and its consent rules. An agent that is
-  // present but off is honest about what exists; one that is on and cannot do
-  // its job teaches the model a false shape of the business (§12).
+  // Rewritten for a full-service agency on 2026-10-23, when chat could first
+  // hand them work: the prospector finds and files businesses, the qualifier
+  // reads what each needs from evidence, the researcher reads the open web and
+  // records research with its sources, and the closer prepares and drafts.
+  // Each is granted agency tools by name only, because a seed cannot know
+  // which connectors an org has. All four run on `sonnet`, though `haiku`
+  // costs less per token: each writes down what it finds, and the Haiku that
+  // ran chat until 2026-10-15 is the model that wrote down people and
+  // addresses nobody had shown it (CLAUDE.md, "True data only").
   //
-  // Left untouched if present, for the same reason as the ICP: once the team
-  // edits a prompt, a re-seed must not silently revert it.
-  const agentSeeds = JSON.parse(
-    readFileSync(join(SEED_DIR, 'agents.json'), 'utf8'),
-  ) as AgentSeed[]
+  // One is seeded DISABLED: `closer` drafts messages to people outside the
+  // building, which an owner turns on deliberately (every draft still waits
+  // for a person). The prospector was off until now because it had no way
+  // to find a business; `find_businesses` gives it one where the agency has
+  // its Google key, and `read_page` reads a page the chat names.
+  //
+  // Read through `recommendedAgentsFrom`, which holds every entry to the
+  // form's own `agentDefInput`, so the seed cannot store a helper a person
+  // could not. Left untouched if present, for the same reason as the ICP:
+  // once the team edits a prompt, a re-seed must not silently revert it.
+  // Settings → Agents offers a live database the file's versions instead.
+  const agentSeeds = recommendedAgentsFrom(
+    JSON.parse(readFileSync(join(SEED_DIR, 'agents.json'), 'utf8')),
+  )
   let agentsInserted = 0
   for (const a of agentSeeds) {
     const inserted = await driver.select<{ id: string }>(
@@ -236,7 +240,7 @@ async function seedInTransaction(
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (org_id, slug) DO NOTHING
        RETURNING id`,
-      [orgId, a.slug, a.name, a.description, a.system_prompt, a.tools, a.model, a.enabled],
+      [orgId, a.slug, a.name, a.description, a.systemPrompt, [...a.tools], a.model, a.enabled],
     )
     if (inserted.length) agentsInserted++
   }

@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { migratedDb,type TestDb } from './helpers.js'
 import { seed, parseCompanySeeds } from '../src/seed.js'
+import { agentDefInput } from '../src/agents.js'
 import { AGENCY_TOOL_NAMES, AGENCY_TOOL_RISK, PERMITTED_TOOLS } from '@agency/core'
 
 const OPTS = { orgName: 'Agency', ownerEmail: 'Owner@Example.com', ownerName: 'Owner' }
@@ -200,14 +201,52 @@ describe('seeding a fresh database', () => {
     /**
      * An agent that is present but off is honest about what exists. One that
      * is on and cannot do its job teaches the model a false shape of the
-     * business, which is the §12 mistake this repo has already made once.
+     * business, which is the §12 mistake this repo has already made once. The
+     * prospector was off for that reason until 2026-10-23, when it was given
+     * `find_businesses` and `read_page`; the closer drafts to people outside
+     * the building, which an owner switches on deliberately.
      */
-    it('leaves off the two that have nothing to work with yet', async () => {
+    it('leaves off only the one that drafts to people outside', async () => {
       const rows = await db.driver.select<{ slug: string; enabled: boolean }>(
         'SELECT slug, enabled FROM agent_defs',
       )
       const on = rows.filter((r) => r.enabled).map((r) => r.slug).sort()
-      expect(on).toEqual(['qualifier', 'researcher'])
+      expect(on).toEqual(['prospector', 'qualifier', 'researcher'])
+    })
+
+    /**
+     * Each was rewritten for a full-service agency (2026-10-23): it sells
+     * whatever a business needs online, and security is one service of
+     * several. And each is handed one job by chat, which it cannot see.
+     */
+    it('describes a full-service agency, and a helper given one job it must be told everything about', async () => {
+      const rows = await db.driver.select<{ slug: string; system_prompt: string; description: string }>(
+        'SELECT slug, system_prompt, description FROM agent_defs',
+      )
+      for (const r of rows) {
+        const prompt = r.system_prompt.toLowerCase()
+        expect(`${prompt} ${r.description.toLowerCase()}`, r.slug).not.toMatch(/application-security agency|security agency/)
+        expect(prompt, r.slug).toMatch(/whatever a business needs online/)
+        expect(prompt, r.slug).toMatch(/one self-contained job/)
+        expect(prompt, r.slug).toMatch(/cannot see the conversation/)
+        // It reports how it knows what it reports, and invents nothing.
+        expect(prompt, r.slug).toMatch(/how you know each fact|where each fact came from/)
+        expect(prompt, r.slug).toMatch(/never invent/)
+        expect(prompt, r.slug).toMatch(/person/)
+        expect(prompt, r.slug).toMatch(/address/)
+        expect(prompt, r.slug).toMatch(/website|domain/)
+      }
+    })
+
+    /**
+     * Each writes down what it finds, and the Haiku that ran chat until
+     * 2026-10-15 is the model that invented people and addresses.
+     */
+    it('runs every helper on sonnet', async () => {
+      const rows = await db.driver.select<{ slug: string; model: string | null }>(
+        'SELECT slug, model FROM agent_defs',
+      )
+      for (const r of rows) expect(r.model, r.slug).toBe('sonnet')
     })
 
     it('gives every agent a description the model can choose by, and a prompt', async () => {
@@ -226,21 +265,34 @@ describe('seeding a fresh database', () => {
      */
     it('tells every agent that absence means unknown', async () => {
       const rows = await db.driver.select<{ slug: string; system_prompt: string }>(
-        "SELECT slug, system_prompt FROM agent_defs WHERE slug IN ('qualifier', 'researcher', 'closer')",
+        'SELECT slug, system_prompt FROM agent_defs',
       )
+      expect(rows).toHaveLength(4)
       for (const r of rows) {
         expect(r.system_prompt.toLowerCase(), r.slug).toMatch(/observed|quotable|stale/)
       }
     })
 
-    it('only grants tools that exist and are classified', async () => {
-      const rows = await db.driver.select<{ slug: string; tools: string[] }>(
-        'SELECT slug, tools FROM agent_defs',
-      )
+    /**
+     * A person's form takes the agency's tools and connector entries
+     * (`mcp__<server>__<tool>`, `mcp__<server>__*`). The seed takes the
+     * agency's tools by name only, because it cannot know which connectors an
+     * org has — and every row it stores is one the form would store.
+     */
+    it('grants the agency’s own tools by name only, and stores nothing the form would refuse', async () => {
+      const rows = await db.driver.select<{
+        slug: string; name: string; description: string; system_prompt: string; tools: string[]
+        model: string | null; enabled: boolean
+      }>('SELECT slug, name, description, system_prompt, tools, model, enabled FROM agent_defs')
       for (const r of rows) {
         for (const tool of r.tools) {
           expect(PERMITTED_TOOLS.has(tool), `${r.slug} was granted ${tool}`).toBe(true)
         }
+        const parsed = agentDefInput.safeParse({
+          slug: r.slug, name: r.name, description: r.description, systemPrompt: r.system_prompt,
+          tools: r.tools, model: r.model ?? undefined, enabled: r.enabled,
+        })
+        expect(parsed.success, `${r.slug}: ${JSON.stringify(parsed.error?.issues[0])}`).toBe(true)
       }
     })
 
@@ -271,7 +323,10 @@ describe('seeding a fresh database', () => {
       const rows = await db.driver.select<{ slug: string; tools: string[] }>(
         'SELECT slug, tools FROM agent_defs',
       )
-      const drafters = rows.filter((r) => r.tools.includes('mcp__agency__queue_touch'))
+      // Both tools that draft for somebody outside the company count.
+      const drafters = rows.filter(
+        (r) => r.tools.includes('mcp__agency__queue_touch') || r.tools.includes('mcp__agency__enrol_contacts'),
+      )
       expect(drafters.map((r) => r.slug)).toEqual(['closer'])
       for (const r of drafters) {
         expect(r.tools, r.slug).toContain('mcp__agency__check_send')
@@ -280,17 +335,40 @@ describe('seeding a fresh database', () => {
     })
 
     /**
-     * The researcher is ENABLED and its prompt says it writes nothing and
-     * sends nothing, so every grant it holds must be a pure read — including
-     * the ones added after it was first seeded.
+     * The researcher is ENABLED and its prompt says it writes to nobody and
+     * changes nothing but research, so every grant it holds must be a pure
+     * read but `record_research` — including the ones added after it was
+     * first seeded.
      */
-    it('lets the researcher read and nothing else', async () => {
+    it('lets the researcher read and record research, and nothing else', async () => {
       const rows = await db.driver.select<{ tools: string[] }>(
         "SELECT tools FROM agent_defs WHERE slug = 'researcher'",
       )
+      expect(rows[0]!.tools).toContain('mcp__agency__record_research')
       for (const tool of rows[0]!.tools) {
+        if (tool === 'mcp__agency__record_research') continue
         const name = tool.replace(/^mcp__agency__/, '') as keyof typeof AGENCY_TOOL_RISK
         expect(AGENCY_TOOL_RISK[name]?.[1], tool).toBe('read_only')
+      }
+    })
+
+    /**
+     * Only the closer may put anything in front of a person, and the two
+     * helpers that file businesses and qualify them hold nothing that waits
+     * on a card at all: a helper parked on a card holds up the chat turn
+     * that asked for it.
+     */
+    it('gives a carded tool to the closer alone', async () => {
+      const rows = await db.driver.select<{ slug: string; tools: string[] }>(
+        'SELECT slug, tools FROM agent_defs',
+      )
+      for (const r of rows) {
+        const carded = r.tools.filter((tool) => {
+          const name = tool.replace(/^mcp__agency__/, '') as keyof typeof AGENCY_TOOL_RISK
+          return AGENCY_TOOL_RISK[name]?.[0] === 'high'
+        })
+        if (r.slug === 'closer') expect(carded.sort(), r.slug).toEqual(['mcp__agency__enrol_contacts', 'mcp__agency__queue_touch'])
+        else expect(carded, r.slug).toEqual([])
       }
     })
 

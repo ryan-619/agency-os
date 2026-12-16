@@ -75,8 +75,14 @@ export interface LockOptions {
  * someone restarts the worker.
  */
 function watchForDisconnect(client: Client, log: Logger, onLost: () => void): void {
+  // Said once: pg emits 'error' for the socket and again for the query the
+  // drop interrupted, and on 2026-10-09 the operator's log carried the line
+  // twice for one drop. The lock is lost once.
+  let said = false
   client.on('error', (err: Error) => {
     onLost()
+    if (said) return
+    said = true
     log.error('the worker lock connection dropped, so the lock is NO LONGER HELD', {
       error: err.name,
       consequence:
@@ -100,7 +106,13 @@ export async function acquireWorkerLock(opts: LockOptions): Promise<WorkerLock> 
   const retryMs = opts.retryMs ?? 2000
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
 
-  const client = new Client({ connectionString: opts.connectionString })
+  // Keepalive, as the pool has (worker.ts): a socket a network change killed
+  // without a reset errors instead of holding a lock nobody can see is gone.
+  const client = new Client({
+    connectionString: opts.connectionString,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10_000,
+  })
   // Before connect(), so a failure during the handshake is handled too.
   client.on('error', () => {})
   await client.connect()

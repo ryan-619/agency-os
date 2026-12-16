@@ -19,6 +19,24 @@
 import { createTransport, type Transporter } from 'nodemailer'
 import type { MessageProvider } from './outreach.js'
 
+/**
+ * Whether nodemailer's error is the server refusing the LOGIN (2026-10-16):
+ * `EAUTH`, which nodemailer sets on every failure of the AUTH exchange, or a
+ * 534 or 535 reply — RFC 4954's answers to AUTH and nothing else, Google's
+ * "app password required" and "username and password not accepted" among
+ * them. A login comes before MAIL FROM, so such a failure proves no message
+ * was offered: `dispatchTouch` puts the row back rather than failing it.
+ * Anything else — the network, a timeout, a 4xx or 5xx to the envelope or
+ * the data — is not one, because then the message may have been offered.
+ * Exact values only: a code spelled otherwise, or a number in a message, is
+ * no evidence.
+ */
+export function isSmtpLoginRefusal(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) return false
+  const e = err as { code?: unknown; responseCode?: unknown }
+  return e.code === 'EAUTH' || e.responseCode === 534 || e.responseCode === 535
+}
+
 export interface SmtpConfig {
   readonly host: string
   readonly port: number
@@ -59,6 +77,12 @@ export function createSmtpProvider(config: SmtpConfig): MessageProvider {
   return {
     name: 'smtp',
     channels: ['email'],
+    // nodemailer's verify(): connect, greet, authenticate, quit. Nothing is sent.
+    async verify() {
+      await get().verify()
+    },
+    // A refused login fails a message before it is offered (`isSmtpLoginRefusal`).
+    loginRefused: isSmtpLoginRefusal,
     async send(message) {
       // Headers are passed through as the send path built them. `In-Reply-To`
       // and `References` are ALSO set through nodemailer's own fields, which

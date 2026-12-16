@@ -19,7 +19,7 @@ import { drizzle } from 'drizzle-orm/pglite'
 import type { Pool } from 'pg'
 import { readLatestHeartbeat, schema, writeHeartbeat, type AgencyDb } from '@agency/db'
 import { migratedDb, type TestDb } from '../../../packages/db/test/helpers.js'
-import { lastHeartbeatAt, startHeartbeat, type HeartbeatDeps, type HeartbeatInputs } from '../src/boot/heartbeat.js'
+import { HEARTBEAT_WRITE_DEADLINE_MS, lastHeartbeatAt, startHeartbeat, type HeartbeatDeps, type HeartbeatInputs } from '../src/boot/heartbeat.js'
 import { answerHealth } from '../src/health.js'
 import type { Logger } from '../src/logger.js'
 
@@ -42,12 +42,14 @@ function capture(): { log: Logger; lines: Line[] } {
   return { log: { debug: at('debug'), info: at('info'), warn: at('warn'), error: at('error') }, lines }
 }
 
-function deferred(): { promise: Promise<void>; resolve: () => void } {
+function deferred(): { promise: Promise<void>; resolve: () => void; reject: (err: unknown) => void } {
   let resolve!: () => void
-  const promise = new Promise<void>((res) => {
+  let reject!: (err: unknown) => void
+  const promise = new Promise<void>((res, rej) => {
     resolve = res
+    reject = rej
   })
-  return { promise, resolve }
+  return { promise, resolve, reject }
 }
 
 /** A driver error that carries the DSN in its message, the way real ones do. */
@@ -199,6 +201,76 @@ describe('the heartbeat loop', () => {
     expect(write).toHaveBeenCalledTimes(1)
     await vi.advanceTimersByTimeAsync(TICK)
     expect(write).toHaveBeenCalledTimes(2)
+  })
+
+  /**
+   * 2026-10-16: a network change left one write hanging on a dead socket,
+   * and every later interval skipped behind it — the row stopped for five
+   * hours while the worker ran. A write past its deadline is given up.
+   */
+  it('writes again once a write has gone unanswered past its deadline', async () => {
+    write.mockImplementationOnce(() => new Promise<void>(() => {}))
+    start()
+    expect(write).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_WRITE_DEADLINE_MS - TICK)
+    expect(write).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(TICK)
+    expect(write).toHaveBeenCalledTimes(2)
+    expect(lines.filter((l) => l.msg.startsWith('heartbeat write never answered'))).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(lines.some((l) => l.msg === 'heartbeat written again')).toBe(true)
+    await vi.advanceTimersByTimeAsync(TICK)
+    expect(write).toHaveBeenCalledTimes(3)
+  })
+
+  /**
+   * Review, 2026-10-20: the write given up is not cancelled. TCP keepalive
+   * kills its dead socket minutes after the replacement landed, and its
+   * catch then said "heartbeat not written" — with an asleep-or-offline hint
+   * — and the next good write "written again", while every write landed.
+   */
+  it('does not start a failure streak, or end one, when a write it gave up settles late', async () => {
+    const hung = deferred()
+    write.mockImplementationOnce(() => hung.promise)
+    start()
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_WRITE_DEADLINE_MS)
+    await vi.advanceTimersByTimeAsync(TICK)
+    expect(lines.filter((l) => l.msg === 'heartbeat written again')).toHaveLength(1)
+    const landed = lastHeartbeatAt()
+
+    hung.reject(Object.assign(new Error('read ETIMEDOUT'), { code: 'ETIMEDOUT' }))
+    await vi.advanceTimersByTimeAsync(TICK)
+    expect(lines.filter((l) => l.msg === 'heartbeat not written; the worker carries on')).toEqual([])
+    expect(lines.filter((l) => l.msg === 'heartbeat written again')).toHaveLength(1)
+    // Its cause is still said, once, at info — never as a warning.
+    expect(lines.filter((l) => l.msg === 'a heartbeat write given up earlier has failed')).toEqual([
+      { level: 'info', msg: 'a heartbeat write given up earlier has failed', fields: expect.objectContaining({ code: 'ETIMEDOUT' }) },
+    ])
+    expect(lastHeartbeatAt()!.getTime()).toBeGreaterThan(landed!.getTime())
+  })
+
+  it('never moves lastHeartbeatAt back when a write it gave up lands after a newer one', async () => {
+    const hung = deferred()
+    write.mockImplementationOnce(() => hung.promise)
+    start()
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_WRITE_DEADLINE_MS)
+    await vi.advanceTimersByTimeAsync(TICK)
+    const newer = lastHeartbeatAt()!
+    expect(newer).toEqual(at(HEARTBEAT_WRITE_DEADLINE_MS + TICK))
+
+    hung.resolve()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(lastHeartbeatAt()).toEqual(newer)
+    expect(lines.filter((l) => l.msg === 'heartbeat written again')).toHaveLength(1)
+  })
+
+  it('stop() does not wait for ever on a write nobody answers', async () => {
+    write.mockImplementationOnce(() => new Promise<void>(() => {}))
+    const stop = start()
+    let done = false
+    void stop().then(() => { done = true })
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_WRITE_DEADLINE_MS)
+    expect(done).toBe(true)
   })
 
   it('stop() waits for the write in flight, and nothing is written after it', async () => {

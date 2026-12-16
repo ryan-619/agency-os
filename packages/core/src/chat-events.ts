@@ -90,8 +90,19 @@ export type ChatEvent = ChatEventBase &
         readonly inputTruncated: boolean
         readonly risk: Risk
         readonly riskRule: RiskRule
-        /** Non-null when the call came from a subagent (§7). */
+        /**
+         * Non-null when the call came from a helper (§7): the id of the
+         * `Agent` call that started it, which is how the SDK labels a
+         * helper's frames (`parent_tool_use_id`).
+         */
         readonly agentId: string | null
+        /**
+         * The slug of the helper that made the call, when the worker knows
+         * it (2026-10-23) — read from the `Agent` call that started it.
+         * Optional: an event from a worker before then has none, and the
+         * browser then says only that a helper made it.
+         */
+        readonly helper?: string | null
       }
     | {
         readonly kind: 'tool_result'
@@ -114,6 +125,12 @@ export type ChatEvent = ChatEventBase &
         readonly risk: Risk
         readonly explain: string
         readonly expiresAt: string
+        /**
+         * The slug of the helper whose call this card is for (2026-10-23),
+         * when a helper made it — never part of `payload`, which is what the
+         * tool would receive. Absent for the main agent's own calls.
+         */
+        readonly helper?: string | null
       }
     | {
         readonly kind: 'approval_resolved'
@@ -245,6 +262,11 @@ function num(o: Record<string, unknown>, key: string): number {
   return v as number
 }
 
+/** The optional `helper`, carried only when the frame has it — so a frame without one parses as it always did. */
+function helperOf(o: Record<string, unknown>): { helper?: string | null } {
+  return o['helper'] === undefined ? {} : { helper: optStr(o, 'helper') }
+}
+
 function bool(o: Record<string, unknown>, key: string): boolean {
   const v = o[key]
   if (typeof v !== 'boolean') fail(key, 'must be a boolean')
@@ -290,6 +312,7 @@ export function parseChatEvent(value: unknown): ChatEvent {
         risk: str(o, 'risk') as Risk,
         riskRule: str(o, 'riskRule') as RiskRule,
         agentId: optStr(o, 'agentId'),
+        ...helperOf(o),
       }
     case 'tool_result':
       return {
@@ -311,6 +334,7 @@ export function parseChatEvent(value: unknown): ChatEvent {
         risk: str(o, 'risk') as Risk,
         explain: str(o, 'explain'),
         expiresAt: str(o, 'expiresAt'),
+        ...helperOf(o),
       }
     case 'approval_resolved': {
       const status = str(o, 'status')

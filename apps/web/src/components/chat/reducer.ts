@@ -42,8 +42,14 @@ export interface ToolBlock {
   readonly risk: Risk
   readonly input: unknown
   readonly inputTruncated: boolean
-  /** Non-null when a subagent made the call. */
+  /** Non-null when a helper (a subagent) made the call: the id of the job it was handed. */
   readonly agentId: string | null
+  /**
+   * The slug of the helper that made the call, when known (2026-10-23). A
+   * reloaded thread reads it from the stored row; rows from before then have
+   * none, and show no helper.
+   */
+  readonly helper: string | null
   status: 'running' | 'ok' | 'failed'
   summary: string
   detail: unknown
@@ -62,6 +68,8 @@ export interface ApprovalBlock {
   readonly risk: Risk
   readonly explain: string
   readonly expiresAt: string
+  /** The helper whose call this is, when a helper asked (2026-10-23). Not stored: a reloaded card has none. */
+  readonly helper: string | null
   status: 'pending' | 'approved' | 'denied' | 'expired'
   decidedByEmail: string | null
   reason: string | null
@@ -206,6 +214,7 @@ export function reduceChat(state: ChatState, event: ChatEvent): ChatState {
             input: event.input,
             inputTruncated: event.inputTruncated,
             agentId: event.agentId,
+            helper: event.helper ?? null,
             status: 'running',
             summary: '',
             detail: null,
@@ -248,6 +257,7 @@ export function reduceChat(state: ChatState, event: ChatEvent): ChatState {
             risk: event.risk,
             explain: event.explain,
             expiresAt: event.expiresAt,
+            helper: event.helper ?? null,
             status: 'pending',
             decidedByEmail: null,
             reason: null,
@@ -476,7 +486,10 @@ export function blocksFromTranscript(
         risk: (str(content, 'risk') || 'low') as Risk,
         input: content['input'] ?? null,
         inputTruncated: false,
+        // Which job a helper's call hung off is not stored; which helper made
+        // it is, on rows written since 2026-10-23.
         agentId: null,
+        helper: str(content, 'helper') || null,
         status: 'running',
         summary: '',
         detail: null,
@@ -512,6 +525,8 @@ export function blocksFromTranscript(
       risk: (a.risk || 'high') as Risk,
       explain: 'This was waiting for a decision when you last left this conversation.',
       expiresAt: a.expiresAt,
+      // The approvals table has no column for the helper that asked.
+      helper: null,
       status: 'pending',
       decidedByEmail: null,
       reason: a.decidedReason,

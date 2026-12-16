@@ -18,7 +18,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import {
-  isCheckViolation, isForeignKeyViolation, isReferencedRowRefusal, isRestrictViolation, isUniqueViolation,
+  isCheckViolation, isForeignKeyViolation, isReferencedRowRefusal, isRestrictViolation, isUndefinedTable, isUniqueViolation,
 } from '../src/index.js'
 import { migratedDb, type TestDb } from './helpers.js'
 
@@ -162,6 +162,9 @@ describe('pg-errors', () => {
     expect(isUniqueViolation({ code: '23505' })).toBe(true)
     expect(isCheckViolation({ code: '23514', constraint: 'tasks_kind_known' }, 'tasks_kind_known')).toBe(true)
     expect(isCheckViolation({ code: '23514', constraint: 'tasks_kind_known' }, 'notes_body_is_bounded')).toBe(false)
+    // 42P01: a table this database does not have (0032's reader, a migration behind) — and nothing else.
+    expect(isUndefinedTable({ cause: { code: '42P01' } })).toBe(true)
+    expect(isUndefinedTable({ code: '23505' })).toBe(false)
   })
 })
 

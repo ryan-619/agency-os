@@ -17,8 +17,13 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { HEARTBEAT_RETIRED_AFTER_DAYS, heartbeatReport, heartbeatReportedStatus } from '@agency/db/queries'
-import { deploymentFacts, sendingAnswer, workerLine, workerModes, type DeploymentFactInput } from '../src/app/settings/facts'
-import { RETIRED_WORKER_WORDS } from '../src/lib/dashboard-view'
+import {
+  IMAP_LOGIN_REFUSED_WORDS, SMTP_LOGIN_REFUSED_WORDS, deploymentFacts, sendingAnswer, workerLine, workerModes, type DeploymentFactInput,
+} from '../src/app/settings/facts'
+import {
+  IMAP_LOGIN_REFUSED_WORDS as DASHBOARD_IMAP_REFUSED, RETIRED_WORKER_WORDS, SMTP_LOGIN_REFUSED_WORDS as DASHBOARD_SMTP_REFUSED,
+} from '../src/lib/dashboard-view'
+import { agentMisconfiguredSentence } from '../src/lib/agent-config'
 
 const NOW = new Date('2026-09-30T12:00:00Z')
 const DAY = 86_400
@@ -202,6 +207,33 @@ describe('the clause is the digest’s', () => {
  * a mailbox" sat beside "Worker last seen 2 minutes ago · sending and
  * reading a mailbox". Review round 3, finding [20].
  */
+describe('the Chat fact', () => {
+  const input = (over: Partial<DeploymentFactInput['flags']> = {}, agent = false, agentProblem?: string): DeploymentFactInput => ({
+    flags: { worker: false, mailIsLocalSink: false, inbound: 'none', cron: false, slack: false, unsubscribe: false, ...over },
+    agent,
+    ...(agentProblem === undefined ? {} : { agentProblem }),
+    secretsKey: 'unset',
+    vercelEnv: undefined,
+    inboundJson: false,
+    inboundResend: false,
+    rescanBatchSize: 25,
+  })
+  const chat = (i: DeploymentFactInput) => deploymentFacts(i).find((f) => f.area === 'Chat')!
+
+  /** Off because of a value, not an absence: it says which variable (review round 15). */
+  it('names a variable set to a value chat cannot use', () => {
+    const c = chat(input({ agentMisconfigured: ['AGENT_URL'] }, false, agentMisconfiguredSentence(['AGENT_URL'])))
+    expect(c.on).toBe(false)
+    expect(c.sentence).toContain('AGENT_URL is set here but is not a full http(s) address')
+    expect(c.sentence).toContain('So chat is off.')
+  })
+
+  it('keeps its sentences for configured and absent', () => {
+    expect(chat(input({ worker: true }, true)).sentence).toBe('The agent runs in the configured worker; chat turns are forwarded to it.')
+    expect(chat(input()).sentence).toBe('Unavailable here: the agent runs only in the worker, which cannot run on a serverless host.')
+  })
+})
+
 describe('the Replies fact', () => {
   const input = (over: Partial<DeploymentFactInput['flags']> = {}, i: Partial<DeploymentFactInput> = {}): DeploymentFactInput => ({
     flags: { worker: false, mailIsLocalSink: false, inbound: 'none', cron: false, slack: false, unsubscribe: false, ...over },
@@ -278,5 +310,61 @@ describe('the Replies fact', () => {
       }
       expect(replies(input({ smsInbound: false })).on).toBe(false)
     })
+  })
+})
+
+describe('a refused mailbox login', () => {
+  const row = (detail: unknown) =>
+    ({ lastTickAt: new Date(NOW.getTime() - 60_000), outreach: 'send-and-receive', chat: 'enabled', detail }) as never
+
+  it('is said on the worker line, in the dashboard’s words', () => {
+    expect(SMTP_LOGIN_REFUSED_WORDS).toBe(DASHBOARD_SMTP_REFUSED)
+    expect(IMAP_LOGIN_REFUSED_WORDS).toBe(DASHBOARD_IMAP_REFUSED)
+    // 2026-10-16: the worker HOLDS approved email while the login is refused —
+    // nothing fails, nothing needs drafting again — and the words say so.
+    expect(SMTP_LOGIN_REFUSED_WORDS).toMatch(/approved emails are HELD/)
+    expect(SMTP_LOGIN_REFUSED_WORDS).not.toMatch(/fail/)
+    const line = workerLine(heartbeatReport(row({ smtpLogin: 'refused' }), true, NOW))
+    expect(line.tone).toBe('warn')
+    expect(line.text).toContain('The mail server REFUSED the sending login')
+    expect(line.text).toContain('approved emails are HELD')
+    const both = workerLine(heartbeatReport(row({ smtpLogin: 'refused', imapLogin: 'refused' }), true, NOW))
+    expect(both.text).toContain('The mailbox REFUSED the reply-reading login')
+  })
+
+  /**
+   * The sender claims no email while the login is refused, so a held email
+   * stays approved or queued with no refusal code and no error: "carries its
+   * reason on the message" is false of it, and the answer to "why would
+   * nothing send?" must not say it, or say `ok`, beside the warn line.
+   */
+  it('makes the Sending answer a warning that names the hold, not a reason on the message', () => {
+    for (const outreach of ['send-and-receive', 'send-only']) {
+      for (const sms of [undefined, 'off', 'on'] as const) {
+        const r = { ...(row({ smtpLogin: 'refused', ...(sms ? { sms } : {}) }) as object), outreach } as never
+        const a = sendingAnswer(heartbeatReport(r, true, NOW))
+        expect(a.tone).toBe('warn')
+        expect(a.text).toContain('approved emails are HELD')
+        expect(a.text).toContain('with no reason on the message')
+        expect(a.text).toContain('./tools/run-worker.sh --gmail')
+        expect(a.text).not.toMatch(/carries its reason on the message/)
+        if (sms === 'on') expect(a.text).toContain('Approved texts still go through DoveSoft.')
+        else expect(a.text).not.toContain('Approved texts still go')
+      }
+    }
+    // Any other answer about the login leaves the Sending answer as it was.
+    const plain = sendingAnswer(heartbeatReport(row({}), true, NOW))
+    for (const smtpLogin of ['unchecked', 'ok', 'unreachable']) {
+      expect(sendingAnswer(heartbeatReport(row({ smtpLogin }), true, NOW))).toEqual(plain)
+    }
+    expect(plain.tone).toBe('ok')
+  })
+
+  it('leaves the line as it was for any other answer', () => {
+    const plain = workerLine(heartbeatReport(row({}), true, NOW))
+    expect(plain.tone).toBe('ok')
+    for (const smtpLogin of ['unchecked', 'ok', 'unreachable']) {
+      expect(workerLine(heartbeatReport(row({ smtpLogin }), true, NOW))).toEqual(plain)
+    }
   })
 })

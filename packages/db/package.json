@@ -12,6 +12,7 @@
     },
     "./migrations": "./migrations/",
     "./seed": "./seed/",
+    "./seed/agents.json": "./seed/agents.json",
     "./schema-version": {
       "types": "./dist/schema-version.d.ts",
       "default": "./dist/schema-version.js"

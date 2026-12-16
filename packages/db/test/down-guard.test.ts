@@ -12,7 +12,9 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { drizzle } from 'drizzle-orm/pglite'
-import { RESTORES_REVOKED_ACCESS_FLAG, migrateDown, migrationStatus } from '../src/migrator.js'
+import {
+  FORGETS_PURGED_MESSAGES_FLAG, RESTORES_REVOKED_ACCESS_FLAG, migrateDown, migrationStatus,
+} from '../src/migrator.js'
 import { schema, type AgencyDb } from '../src/index.js'
 import { migratedDb, migrations, type TestDb } from './helpers.js'
 
@@ -105,6 +107,88 @@ describe('reverting 0018 while somebody has revoked access', () => {
   })
 })
 
+/**
+ * Reverting 0032 drops `purged_messages`: what "Delete everywhere" kept of
+ * each email that went, so its unsubscribe link and a "stop" reply to it
+ * still record the opt-out. Dropped, each of those opt-outs is recorded
+ * nowhere — and applying 0032 again cannot rebuild the records. Review of the
+ * 0032 fix, 2026-10-22: the down ran with no refusal, and its comment said a
+ * click then took the loud path, which neither the code before 0032 nor 0032's
+ * own did.
+ */
+describe('reverting 0032 while Delete everywhere keeps a record of an email that went', () => {
+  let test: TestDb
+  let orgId: string
+
+  beforeEach(async () => {
+    test = await migratedDb()
+    const db = drizzle(test.pg, { schema }) as unknown as AgencyDb
+    orgId = (await db.insert(schema.orgs).values({ name: 'Agency' }).returning({ id: schema.orgs.id }))[0]!.id
+    await db.insert(schema.purgedMessages).values([
+      { orgId, touchId: '11111111-1111-4111-8111-111111111111', providerId: '<m1@agency.test>', recipient: 'jo@rentman.io' },
+      { orgId, touchId: '22222222-2222-4222-8222-222222222222', providerId: null, recipient: 'priya@rentman.io' },
+    ])
+  }, 30_000)
+
+  afterEach(async () => {
+    await test?.close()
+  })
+
+  /** How many migrations stand above 0032, so `down N` reaches it whatever is added later. */
+  const toReach0032 = (): number => migrations().filter((m) => m.version >= '0032').length
+  const applied = async (): Promise<string[]> =>
+    (await migrationStatus(test.driver, migrations())).filter((r) => r.applied).map((r) => r.version)
+  const tableExists = async (): Promise<boolean> => {
+    const [t] = await test.driver.select<{ n: number }>(
+      `SELECT count(*)::int AS n FROM information_schema.tables WHERE table_name = 'purged_messages'`,
+    )
+    return t!.n === 1
+  }
+
+  it('refuses, naming how many records would go and the flag that overrides it, before anything is reverted', async () => {
+    const before = await applied()
+    const err = await migrateDown(test.driver, migrations(), toReach0032()).then(
+      () => null,
+      (e: unknown) => e as Error,
+    )
+    expect(err).toBeInstanceOf(Error)
+    expect(err!.message).toContain('0032')
+    expect(err!.message).toContain('keeps 2 emails')
+    expect(err!.message).toContain('recorded nowhere')
+    expect(err!.message).toContain(FORGETS_PURGED_MESSAGES_FLAG)
+    expect(err!.message).toContain('Nothing was reverted')
+    expect(await applied()).toEqual(before)
+    expect(await tableExists()).toBe(true)
+  })
+
+  it('refuses a longer revert that passes 0032, even one the 0018 flag allows', async () => {
+    await expect(
+      migrateDown(test.driver, migrations(), toReach0032() + 3, () => {}, { restoresRevokedAccess: true }),
+    ).rejects.toThrow(/purged_messages/)
+    expect(await tableExists()).toBe(true)
+  })
+
+  it('says one email in the singular', async () => {
+    await test.driver.select(`DELETE FROM purged_messages WHERE provider_id IS NULL`)
+    await expect(migrateDown(test.driver, migrations(), toReach0032())).rejects.toThrow(/keeps 1 email /)
+  })
+
+  it('reverts when the caller says it means to forget them', async () => {
+    const undone = await migrateDown(test.driver, migrations(), toReach0032(), () => {}, { forgetsPurgedMessages: true })
+    expect(undone).toContain('0032')
+    expect(await tableExists()).toBe(false)
+  })
+
+  it('reverts without the flag once nothing is kept — the prune has run', async () => {
+    await test.driver.select(`DELETE FROM purged_messages`)
+    expect(await migrateDown(test.driver, migrations(), toReach0032())).toContain('0032')
+  })
+
+  it('does not refuse "down all": that drops the suppression list and every org too', async () => {
+    expect(await migrateDown(test.driver, migrations(), 'all')).toContain('0001')
+  })
+})
+
 describe('the CLI', () => {
   const cli = readFileSync(fileURLToPath(new URL('../src/cli.ts', import.meta.url)), 'utf8')
 
@@ -112,5 +196,12 @@ describe('the CLI', () => {
     expect(cli).toContain('RESTORES_REVOKED_ACCESS_FLAG')
     expect(cli.match(/restoresRevokedAccess/g)?.length ?? 0).toBeGreaterThanOrEqual(2)
     expect(cli).not.toMatch(/restoresRevokedAccess:\s*true/)
+  })
+
+  it('passes 0032’s flag through too, and never by default', () => {
+    expect(cli).toContain('FORGETS_PURGED_MESSAGES_FLAG')
+    expect(cli).toContain('MIGRATE_DOWN_FLAGS')
+    expect(cli.match(/forgetsPurgedMessages/g)?.length ?? 0).toBeGreaterThanOrEqual(2)
+    expect(cli).not.toMatch(/forgetsPurgedMessages:\s*true/)
   })
 })

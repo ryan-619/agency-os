@@ -73,7 +73,22 @@ export interface WorkerStatusLike {
    * absent reads as null.
    */
   readonly sms?: 'on' | 'off' | null
+  /**
+   * Whether the mailboxes accepted the worker's logins (`heartbeatMailLogin`):
+   * a `refused` one is said on the worker line, because approved email is
+   * held on it (since 2026-10-16 the worker claims none while the login is
+   * refused), or no reply is read. Optional, absent reads as null.
+   */
+  readonly smtpLogin?: 'unchecked' | 'ok' | 'refused' | 'unreachable' | null
+  readonly imapLogin?: 'unchecked' | 'ok' | 'refused' | 'unreachable' | null
 }
+
+/** The sending mailbox refused the worker's login: what the worker line says. */
+export const SMTP_LOGIN_REFUSED_WORDS =
+  'the mail server REFUSED the sending login — approved emails are HELD, not sent, until it is fixed where the worker runs (./tools/run-worker.sh --gmail)'
+/** The reply mailbox refused the worker's login. */
+export const IMAP_LOGIN_REFUSED_WORDS =
+  'the mailbox REFUSED the reply-reading login — replies are not being read until it is fixed where the worker runs (./tools/run-worker.sh --gmail)'
 
 /**
  * What the worker is called: its status, or `retired` — `heartbeatReportedStatus`
@@ -286,11 +301,21 @@ export function workerLine(w: WorkerStatusLike, now: Date): WorkerLine {
           : w.chat === 'disabled'
             ? 'chat off'
             : null
+      // A refused login outranks everything else on the line: the worker is
+      // live and the email it was approved to send is held until it is fixed.
+      const smtpRefused = w.smtpLogin === 'refused'
+      const imapRefused = w.imapLogin === 'refused'
       return {
-        tone: 'ok',
+        tone: smtpRefused || imapRefused ? 'warn' : 'ok',
         lead: age === null ? 'Worker reporting in' : `Worker last seen ${elapsed(age)} ago`,
         at: null,
-        tail: join([doing ?? null, texts, chat]),
+        tail: join([
+          smtpRefused ? SMTP_LOGIN_REFUSED_WORDS : null,
+          imapRefused ? IMAP_LOGIN_REFUSED_WORDS : null,
+          doing ?? null,
+          texts,
+          chat,
+        ]),
       }
     }
     case 'silent':
@@ -509,6 +534,23 @@ const RECHECKED = 'checking every rule again at the moment of sending'
  * a worker from before 0019) gets the mailbox's sentence alone.
  */
 function liveWorkerDoing(w: WorkerStatusLike): string {
+  // A refused sending login HOLDS email (2026-10-16): the worker claims no
+  // email row, so none goes and none carries a reason — the worker line says
+  // the same, and this bullet must not say it sends email beside it.
+  if ((w.outreach === 'send-and-receive' || w.outreach === 'send-only') && w.smtpLogin === 'refused') {
+    const mailbox = w.outreach === 'send-and-receive' ? ' It reads the mailbox for replies.' : ' It is not reading a mailbox.'
+    const texts =
+      smsOf(w) === 'on'
+        ? ` Approved texts still go through DoveSoft, ${RECHECKED}.`
+        : smsOf(w) === 'off'
+          ? ' SMS is switched off in it, so an approved text waits in the queue.'
+          : ''
+    return (
+      'It is sending no email: the mail server refused its sending login, so approved emails are held — each waits ' +
+      'as it is, approved or queued, with no reason on the message, and only the worker’s log says why — until it is fixed where the ' +
+      `worker runs (./tools/run-worker.sh --gmail).${mailbox}${texts}`
+    )
+  }
   if (smsOf(w) === 'on') {
     switch (w.outreach) {
       case 'send-and-receive':

@@ -18,6 +18,7 @@ import type { McpServerConfig, Options } from '@anthropic-ai/claude-agent-sdk'
 import type { ChatEvent, ChatEventBody, TurnEndReason } from '@agency/core'
 import { openQuery } from '../runtime/open-query.js'
 import { mapSdkMessage, type MapContext } from './map-sdk.js'
+import { isLostTranscript, sdkFailureFields } from './sdk-failure.js'
 
 export interface TurnDeps {
   readonly orgId: string
@@ -186,6 +187,36 @@ export function startTurn(deps: TurnDeps, req: TurnRequest): RunningTurn {
     },
     usd: deps.usd,
     sessionCostUsd: (turnUsd) => deps.usd(sessionCostBefore + turnUsd),
+    // This turn's jobs for helpers, so their frames and results are named.
+    helperCalls: new Map(),
+  }
+
+  /**
+   * The tool calls shown this turn that no result has answered yet, so the
+   * turn can close them when it ends (2026-10-23). Stop or the wall clock
+   * kills the CLI with its helpers (measured against 2.1.308: no request
+   * after the abort), and nothing then answers the `Agent` call or a
+   * helper's call in flight: the card said "working…" under a finished turn,
+   * and again after a reload, from the stored rows. A call left open only
+   * by a worker that died stays open, as it was when it died.
+   */
+  const unanswered = new Set<string>()
+  const closeUnanswered = (): void => {
+    for (const toolUseId of unanswered) {
+      const job = mapCtx.helperCalls?.get(toolUseId)
+      emit({
+        kind: 'tool_result',
+        toolUseId,
+        ok: false,
+        summary: job
+          ? `The turn ended before ${job.helper ? `the ${job.helper}` : 'the helper'} reported back.`
+          : 'No answer came back before the turn ended.',
+        detail: null,
+        detailTruncated: false,
+        durationMs: 0,
+      })
+    }
+    unanswered.clear()
   }
 
   const run = async (): Promise<void> => {
@@ -244,22 +275,64 @@ export function startTurn(deps: TurnDeps, req: TurnRequest): RunningTurn {
 
       emit({ kind: 'turn_started', userMessageId: randomUUID() })
 
-      const messages = openQuery({ prompt: req.text, options: req.options, mcpServers: req.mcpServers, log: deps.log })
-      for await (const message of messages) {
-        for (const body of mapSdkMessage(message, mapCtx)) {
-          if (body.kind === 'error') explained = true
-          if (body.kind === 'turn_finished') {
-            // Held back: the finish is emitted once, in the finally, so every
-            // exit path produces exactly one and the browser has a single
-            // thing to wait for.
-            reason = body.reason
-            sdkSessionId = body.sdkSessionId
+      // A thread resumes the CLI's own transcript of it (§5.3). When that
+      // transcript is gone — on 2026-12-16 the Mac's copies had been deleted
+      // with the CLI binary itself — the CLI answers "No conversation found
+      // with session ID" before any model request, and every later message in
+      // the thread failed the same way. So a resume the CLI cannot find is
+      // asked again ONCE as a fresh conversation, only when nothing has been
+      // shown yet; the new session id is stored as the thread's handle.
+      let options = req.options
+      let freshAfterLostTranscript = false
+      for (;;) {
+        let shown = false
+        // Each attempt gets its own controller, which Stop and the wall clock
+        // (req.abort) abort. The SDK aborts the controller it was handed when
+        // it closes its transport, so handing it req.abort's own spent the
+        // turn's: a retry after a lost transcript started already aborted and
+        // ended as "Stopped" (2026-12-16), and Stop did nothing afterwards.
+        const attempt = new AbortController()
+        const relay = (): void => attempt.abort()
+        if (req.abort.signal.aborted) attempt.abort()
+        else req.abort.signal.addEventListener('abort', relay, { once: true })
+        options = { ...options, abortController: attempt }
+        try {
+          const messages = openQuery({ prompt: req.text, options, mcpServers: req.mcpServers, log: deps.log })
+          for await (const message of messages) {
+            for (const body of mapSdkMessage(message, mapCtx)) {
+              if (body.kind !== 'cost' && body.kind !== 'turn_finished') shown = true
+              if (body.kind === 'error') explained = true
+              if (body.kind === 'turn_finished') {
+                // Held back: the finish is emitted once, in the finally, so every
+                // exit path produces exactly one and the browser has a single
+                // thing to wait for.
+                reason = body.reason
+                sdkSessionId = body.sdkSessionId
+                continue
+              }
+              if (body.kind === 'cost') {
+                costSeenUsd += Number.parseFloat(body.turnCostUsd)
+              }
+              if (body.kind === 'tool_call' && body.toolUseId) unanswered.add(body.toolUseId)
+              if (body.kind === 'tool_result') unanswered.delete(body.toolUseId)
+              emit(body)
+            }
+          }
+          break
+        } catch (err) {
+          if (
+            !freshAfterLostTranscript && options.resume !== undefined && !shown &&
+            !req.abort.signal.aborted && isLostTranscript(err)
+          ) {
+            freshAfterLostTranscript = true
+            deps.log.warn('this thread’s saved conversation is gone; starting it afresh', { turnId: deps.turnId })
+            const { resume: _lost, ...rest } = options
+            options = rest
             continue
           }
-          if (body.kind === 'cost') {
-            costSeenUsd += Number.parseFloat(body.turnCostUsd)
-          }
-          emit(body)
+          throw err
+        } finally {
+          req.abort.signal.removeEventListener('abort', relay)
         }
       }
     } catch (err) {
@@ -269,7 +342,7 @@ export function startTurn(deps: TurnDeps, req: TurnRequest): RunningTurn {
         reason = 'error'
         deps.log.error('turn failed', {
           turnId: deps.turnId,
-          error: err instanceof Error ? err.name : 'UnknownError',
+          ...sdkFailureFields(err),
           alreadyExplained: explained,
         })
         if (!explained) {
@@ -312,6 +385,16 @@ export function startTurn(deps: TurnDeps, req: TurnRequest): RunningTurn {
         }
       } catch (err) {
         deps.log.error('could not cancel the approvals this turn left pending', {
+          turnId: deps.turnId,
+          error: err instanceof Error ? err.name : 'UnknownError',
+        })
+      }
+      // Every call still shown as working is answered: the turn is over, and
+      // nothing else will. Never allowed to throw, like the cancel above.
+      try {
+        closeUnanswered()
+      } catch (err) {
+        deps.log.error('could not close the calls this turn left unanswered', {
           turnId: deps.turnId,
           error: err instanceof Error ? err.name : 'UnknownError',
         })

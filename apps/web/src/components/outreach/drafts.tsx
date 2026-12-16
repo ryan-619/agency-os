@@ -1,14 +1,18 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { When } from '@/components/when'
+import { toast } from '../toast/toast'
 import {
-  EVIDENCE_LINES_SHOWN, KEY_HELP, OTHER_CAMPAIGN_NOTE,
-  addressedByLabel, approvability, approveBlock, approveFootnote, approvedMessage, candidateLine, checkedUnderLabel,
-  draftTitle, evidenceHeading, evidenceNote, keyAction, queueNoSenderNote, templateLine,
-  type AddressedBy, type Approvability, type CandidateDecision, type CheckedUnder, type DraftEvidence,
+  EDIT_BODY_MAX, EDIT_SUBJECT_MAX, EDITING_BLOCKS_APPROVAL, EVIDENCE_LINES_SHOWN, KEY_HELP, OTHER_CAMPAIGN_NOTE, POLISH_NOTE,
+  addressedByLabel, approvability, approveBlock, approveFootnote, approvedMessage, approvedToast, candidateLine, checkedUnderLabel,
+  draftTitle, editNote, evidenceHeading, evidenceNote, keyAction, polishLine, polishSummary, queueNoSenderNote, templateLine,
+  wordsEditable,
+  type AddressedBy, type Approvability, type CandidateDecision, type CheckedUnder, type DraftEvidence, type DraftPolish,
   type DraftTemplate,
 } from '@/lib/approval-view'
+import { wordDiff } from '@/lib/word-diff'
+import type { RecipientAddressSource } from '@/lib/address-source'
 
 /**
  * Message drafts waiting for a person (PROMPT.md §2.4, §8.4).
@@ -33,6 +37,12 @@ import {
  *
  * The body is shown whole and unformatted. Someone deciding whether this may
  * be sent has to see exactly what will be sent.
+ *
+ * The words of an email or LinkedIn draft can be EDITED here (2026-10-08),
+ * through `editDraft`: saved only over the words this page loaded, and while
+ * an edit is open the card cannot be approved — by button or by key — because
+ * approval is of the saved words. A text cannot be edited: it is a registered
+ * template filled for one person.
  */
 
 export interface DraftCandidate {
@@ -40,6 +50,12 @@ export interface DraftCandidate {
   readonly label: string
   /** `previewSend` under `DraftView.checkedUnder`; null when there was no campaign to check under. */
   readonly decision: CandidateDecision | null
+  /**
+   * Where the address this draft would use came from (0029), worded on the
+   * server; null on LinkedIn and for a person without the address. Shown
+   * beside the chosen person — an <option> holds text only.
+   */
+  readonly addressSource?: RecipientAddressSource | null
 }
 
 export interface DraftView {
@@ -61,6 +77,86 @@ export interface DraftView {
   readonly evidence: DraftEvidence | null
   /** The registered template an SMS draft was rendered from (0019); absent on every other channel. */
   readonly template?: DraftTemplate | null
+  /**
+   * The template an enrolment opener was reworded from, beside the model's
+   * words (0031). Absent when the words are not a model's rewording — which
+   * is NOT a promise they are the template's: a chat draft is written whole,
+   * and a polish stored before 0031 carries no row.
+   */
+  readonly polish?: DraftPolish | null
+}
+
+/**
+ * The marker under a reworded opener, and the diff behind it (0031): the
+ * template's words struck through, the draft's underlined, each with a word
+ * a screen reader says. Computed only while open, from the words on the
+ * card now — so a save in this card shows at once, and the diff is hidden
+ * while the editor is open. Text nodes only: no HTML is built from either
+ * body. A component of its own because hooks cannot run inside the map.
+ */
+function PolishDiff({ polish, body }: { polish: DraftPolish; body: string }) {
+  const [open, setOpen] = useState(false)
+  const line = polishLine(polish, body)
+  const diff = useMemo(() => (open ? wordDiff(polish.templateBody, body) : null), [open, polish.templateBody, body])
+  return (
+    <div style={{ margin: '-4px 0 10px' }}>
+      <p className="hint" style={{ margin: 0 }}>
+        {line.label}{' '}
+        <button type="button" className="linkish" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+          {open ? 'Hide it' : line.toggle}
+        </button>
+      </p>
+      {diff ? (
+        <>
+          <p className="hint" style={{ margin: '6px 0 4px' }}>{polishSummary(diff)}.</p>
+          <pre className="mono approval-payload polish-diff">
+            {diff.segments.map((seg, i) =>
+              seg.kind === 'same' ? (
+                <span key={i}>{seg.text}</span>
+              ) : seg.kind === 'removed' ? (
+                <del key={i}>
+                  <span className="sr-only">removed: </span>
+                  {seg.text}
+                </del>
+              ) : (
+                <ins key={i}>
+                  <span className="sr-only">added: </span>
+                  {seg.text}
+                </ins>
+              ),
+            )}
+          </pre>
+          <p className="hint" style={{ margin: '4px 0 0' }}>{POLISH_NOTE}</p>
+        </>
+      ) : null}
+    </div>
+  )
+}
+
+/**
+ * Where the chosen person's address came from (0029), under the recipient:
+ * a page it was seen on is a link, opened as the Research card opens a
+ * source; a source nobody can vouch for reads as a warning — somebody is
+ * about to approve a message to it.
+ */
+function RecipientFrom({ source }: { source: RecipientAddressSource }) {
+  const { label, line } = source
+  return (
+    <span className={line.tone === 'warn' ? 'address-source err-line' : 'address-source'}>
+      {label}:{' '}
+      {line.href ? (
+        <>
+          {line.before}
+          <a href={line.href} target="_blank" rel="noopener noreferrer nofollow" title={line.href}>
+            {line.linkText}
+          </a>
+        </>
+      ) : (
+        line.words
+      )}
+      .
+    </span>
+  )
 }
 
 export interface CampaignChoice {
@@ -73,6 +169,8 @@ export interface CampaignChoice {
 
 type Settled = { outcome: 'approved' | 'refused' | 'taken'; message: string }
 type Choice = { contactId: string; campaignId: string; note: string }
+type Words = { subject: string | null; body: string | null }
+type Editor = { subject: string; body: string }
 
 const EMPTY: Choice = { contactId: '', campaignId: '', note: '' }
 
@@ -108,7 +206,53 @@ export function DraftQueue({
   const [armed, setArmed] = useState<string | null>(null)
   /** Why `a` did nothing, shown on the card that was asked. */
   const [explained, setExplained] = useState<Record<string, string>>({})
+  /** The words as last saved — the page's, until an edit is saved here. */
+  const [words, setWords] = useState<Record<string, Words>>(() =>
+    Object.fromEntries(drafts.map((d) => [d.id, { subject: d.subject, body: d.body }])),
+  )
+  /** An open, unsaved edit. While one is open the card cannot be approved. */
+  const [editing, setEditing] = useState<Record<string, Editor | undefined>>({})
   const cards = useRef(new Map<string, HTMLDivElement>())
+
+  const wordsOf = (d: DraftView): Words => words[d.id] ?? { subject: d.subject, body: d.body }
+
+  const saveWords = async (draft: DraftView): Promise<void> => {
+    const edit = editing[draft.id]
+    if (!edit) return
+    const before = wordsOf(draft)
+    setBusy(draft.id)
+    setErrors((e) => ({ ...e, [draft.id]: '' }))
+    try {
+      const res = await fetch(`/api/touches/${draft.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          subject: before.subject === null && edit.subject.trim() === '' ? null : edit.subject,
+          body: edit.body,
+          expectedSubject: before.subject,
+          expectedBody: before.body,
+        }),
+      })
+      const answer = (await res.json().catch(() => ({}))) as {
+        error?: string
+        subject?: string | null
+        body?: string | null
+        changed?: boolean
+      }
+      if (res.ok) {
+        setWords((w) => ({ ...w, [draft.id]: { subject: answer.subject ?? null, body: answer.body ?? null } }))
+        setEditing((x) => ({ ...x, [draft.id]: undefined }))
+        if (answer.changed) toast.success('Saved. Approve the new words when they are right.')
+        else toast.info('Nothing had changed.')
+      } else {
+        setErrors((e) => ({ ...e, [draft.id]: answer.error ?? 'That did not save.' }))
+      }
+    } catch {
+      setErrors((e) => ({ ...e, [draft.id]: 'The request did not complete. Nothing was saved; try again.' }))
+    } finally {
+      setBusy(null)
+    }
+  }
 
   const pick = (id: string, patch: Partial<Choice>) => {
     setChoice((c) => ({ ...c, [id]: { ...EMPTY, ...c[id], ...patch } }))
@@ -131,16 +275,16 @@ export function DraftQueue({
       })
       const body = (await res.json().catch(() => ({}))) as { error?: string }
       if (res.ok) {
+        const message =
+          decision === 'approved'
+            ? approvedMessage(draft.channel, noSenderNote)
+            : 'Denied. Nothing was sent, and the note is kept with the draft.'
         setSettled((s) => ({
           ...s,
-          [draft.id]: {
-            outcome: decision === 'approved' ? 'approved' : 'refused',
-            message:
-              decision === 'approved'
-                ? approvedMessage(draft.channel, noSenderNote)
-                : 'Denied. Nothing was sent, and the note is kept with the draft.',
-          },
+          [draft.id]: { outcome: decision === 'approved' ? 'approved' : 'refused', message },
         }))
+        // The card keeps the whole sentence; the pop-up says its gist.
+        toast.success(decision === 'approved' ? approvedToast(draft.channel, noSenderNote) : message)
       } else if (res.status === 409) {
         setSettled((s) => ({ ...s, [draft.id]: { outcome: 'taken', message: 'Someone else decided this first.' } }))
       } else {
@@ -162,6 +306,7 @@ export function DraftQueue({
       contactId: chosen.contactId,
       campaignId: chosen.campaignId,
       block: approveBlock(decisionFor(d, chosen.contactId), d.channel),
+      editing: editing[d.id] !== undefined,
     })
   }
 
@@ -303,7 +448,7 @@ export function DraftQueue({
               data-draft-card={d.id}
               tabIndex={0}
               role="group"
-              aria-label={`Draft: ${draftTitle(d.subject, d.template)}`}
+              aria-label={`Draft: ${draftTitle(wordsOf(d).subject, d.template)}`}
               onFocus={(e) => {
                 if (e.target === e.currentTarget) setFocused(d.id)
               }}
@@ -317,7 +462,7 @@ export function DraftQueue({
               style={{ outline: focused === d.id ? '2px solid var(--accent)' : 'none', outlineOffset: 2 }}
             >
               <div className="approval-head">
-                <strong>{draftTitle(d.subject, d.template)}</strong>
+                <strong>{draftTitle(wordsOf(d).subject, d.template)}</strong>
                 <span className="pill">{d.channel}</span>
                 {d.company && companyHref ? (
                   <a href={companyHref} className="muted" style={{ fontSize: 12.5 }}>
@@ -329,7 +474,71 @@ export function DraftQueue({
                 </span>
               </div>
 
-              <pre className="mono approval-payload">{d.body ?? ''}</pre>
+              {editing[d.id] ? (
+                <div className="draft-edit">
+                  <label>
+                    Subject
+                    <input
+                      value={editing[d.id]!.subject}
+                      maxLength={EDIT_SUBJECT_MAX}
+                      onChange={(e) => {
+                        const subject = e.target.value
+                        setEditing((x) => ({ ...x, [d.id]: { ...x[d.id]!, subject } }))
+                      }}
+                    />
+                  </label>
+                  <label>
+                    Message
+                    <textarea
+                      rows={Math.min(18, Math.max(6, (editing[d.id]!.body.match(/\n/g)?.length ?? 0) + 2))}
+                      value={editing[d.id]!.body}
+                      maxLength={EDIT_BODY_MAX}
+                      onChange={(e) => {
+                        const body = e.target.value
+                        setEditing((x) => ({ ...x, [d.id]: { ...x[d.id]!, body } }))
+                      }}
+                    />
+                    <span className="hint">
+                      {[...editing[d.id]!.body].length.toLocaleString('en')} / {EDIT_BODY_MAX.toLocaleString('en')} characters.{' '}
+                      {editNote(d.channel)}
+                    </span>
+                  </label>
+                  <div className="approval-actions">
+                    <button type="button" disabled={busy === d.id} onClick={() => void saveWords(d)}>
+                      Save words
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary"
+                      disabled={busy === d.id}
+                      onClick={() => setEditing((x) => ({ ...x, [d.id]: undefined }))}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <pre className="mono approval-payload">{wordsOf(d).body ?? ''}</pre>
+                  {d.polish ? <PolishDiff polish={d.polish} body={wordsOf(d).body ?? ''} /> : null}
+                  {canDecide && !done && wordsEditable(d.channel) ? (
+                    <p style={{ margin: '-4px 0 10px' }}>
+                      <button
+                        type="button"
+                        className="linkish"
+                        disabled={busy === d.id}
+                        onClick={() => {
+                          const w = wordsOf(d)
+                          setArmed((a) => (a === d.id ? null : a))
+                          setEditing((x) => ({ ...x, [d.id]: { subject: w.subject ?? '', body: w.body ?? '' } }))
+                        }}
+                      >
+                        Edit the words
+                      </button>
+                    </p>
+                  ) : null}
+                </>
+              )}
               {d.template ? (
                 <p className="hint" style={{ margin: '-4px 0 10px' }}>
                   {templateLine(d.template)}
@@ -413,6 +622,7 @@ export function DraftQueue({
                           {decision?.reason && decision.code !== 'unchecked' ? <> The rule: {decision.reason}</> : null}
                         </span>
                       ) : null}
+                      {chosenPerson?.addressSource ? <RecipientFrom source={chosenPerson.addressSource} /> : null}
                       {d.candidates.length === 0 && companyHref ? (
                         <span className="hint">
                           Add a contact on <a href={companyHref}>the company page</a> first — with their timezone, or
@@ -467,7 +677,10 @@ export function DraftQueue({
                   <div className="approval-actions">
                     <button
                       type="button"
-                      disabled={busy === d.id || !chosen.contactId || !chosen.campaignId || block !== null}
+                      disabled={
+                        busy === d.id || !chosen.contactId || !chosen.campaignId || block !== null || editing[d.id] !== undefined
+                      }
+                      title={editing[d.id] !== undefined ? EDITING_BLOCKS_APPROVAL : undefined}
                       onClick={() => void decide(d, 'approved')}
                     >
                       Approve

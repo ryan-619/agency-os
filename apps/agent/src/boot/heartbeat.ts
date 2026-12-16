@@ -22,6 +22,7 @@
 import { writeHeartbeat, type AgencyDb } from '@agency/db'
 import type { HealthInputs } from '../health.js'
 import type { Logger } from '../logger.js'
+import { faultFields } from '../log-fields.js'
 
 /** What one heartbeat row says about the worker, read fresh at every write. */
 export interface HeartbeatInputs {
@@ -52,6 +53,11 @@ export interface HeartbeatDeps {
  */
 const VERSION = process.env['npm_package_version'] ?? null
 
+/** The version every heartbeat row carries, for the worker's own view (`worker_status`). */
+export function workerVersion(): string | null {
+  return VERSION
+}
+
 /** The instant stamped on the last row that actually reached the database. */
 let lastWritten: Date | null = null
 
@@ -65,13 +71,29 @@ let lastWritten: Date | null = null
  * so a database that is slow for a minute produces one late row rather than
  * a burst of four the moment it recovers.
  *
+ * But a write is not waited on for ever (2026-10-16). On the operator's Mac a
+ * network change left one write hanging on a socket that had silently died —
+ * no error, no answer — and every later interval saw it "in flight" and
+ * skipped, so the row stopped at 06:51 while the worker went on sending for
+ * five hours and `/api/health` called it silent. A write older than
+ * `HEARTBEAT_WRITE_DEADLINE_MS` (or four intervals, if longer) is given up:
+ * logged once, and the next interval writes again on another connection. The
+ * abandoned promise is left to settle on its own; it can no longer block one,
+ * nor, when it settles, start a failure streak, end one, or move
+ * `lastHeartbeatAt` back to its older instant.
+ *
  * stop() is memoised and awaits the write in flight, so shutting down never
  * closes the pool under a heartbeat — the same rule the voice service learned
  * the hard way — and nothing is written after it resolves.
  */
+/** How long one write may stay unanswered before the next interval writes anyway. */
+export const HEARTBEAT_WRITE_DEADLINE_MS = 120_000
+
 export function startHeartbeat(deps: HeartbeatDeps): () => Promise<void> {
   let stopped = false
   let inFlight: Promise<void> | null = null
+  let inFlightSince = 0
+  const deadlineMs = Math.max(HEARTBEAT_WRITE_DEADLINE_MS, deps.intervalMs * 4)
   /**
    * The error class of the failure streak in progress, or null when the last
    * write landed. One line when a streak starts or its cause changes, one
@@ -82,8 +104,16 @@ export function startHeartbeat(deps: HeartbeatDeps): () => Promise<void> {
    */
   let failing: string | null = null
   let failures = 0
+  /**
+   * Which write is the current one. A write given up at its deadline is not
+   * cancelled — it settles whenever its socket does, often minutes after its
+   * replacement landed (2026-10-20 review) — and it must not speak for the
+   * loop then: its late failure is not a new streak, its late success is not
+   * a recovery, and its older instant never moves `lastHeartbeatAt` back.
+   */
+  let generation = 0
 
-  const beat = async (): Promise<void> => {
+  const beat = async (gen: number): Promise<void> => {
     const at = new Date()
     try {
       const i = deps.inputs()
@@ -97,6 +127,11 @@ export function startHeartbeat(deps: HeartbeatDeps): () => Promise<void> {
         // how long is too long, so a slow tick is not mistaken for silence.
         detail: { ...i.detail, intervalMs: deps.intervalMs, version: VERSION },
       })
+      if (gen !== generation) {
+        // Given up, and then it landed: the row holds it, but never as news.
+        if (lastWritten === null || at.getTime() > lastWritten.getTime()) lastWritten = at
+        return
+      }
       lastWritten = at
       if (failing !== null) {
         deps.log.info('heartbeat written again', { workerId: deps.workerId, failedWrites: failures })
@@ -104,13 +139,19 @@ export function startHeartbeat(deps: HeartbeatDeps): () => Promise<void> {
         failures = 0
       }
     } catch (err) {
+      if (gen !== generation) {
+        // Already counted and said when it was given up; this is only its
+        // cause, which that line could not name. Info, so it is no new warning.
+        deps.log.info('a heartbeat write given up earlier has failed', { workerId: deps.workerId, ...faultFields(err) })
+        return
+      }
       // Only the class: a driver error can carry the DSN (§2.3).
       const name = err instanceof Error ? err.name : 'UnknownError'
       failures += 1
       if (failing !== name) {
         deps.log.warn('heartbeat not written; the worker carries on', {
           workerId: deps.workerId,
-          error: name,
+          ...faultFields(err),
         })
         failing = name
       }
@@ -118,10 +159,23 @@ export function startHeartbeat(deps: HeartbeatDeps): () => Promise<void> {
   }
 
   const tick = (): void => {
-    if (stopped || inFlight !== null) return
-    inFlight = beat().finally(() => {
-      inFlight = null
+    if (stopped) return
+    if (inFlight !== null) {
+      if (Date.now() - inFlightSince < deadlineMs) return
+      // A write nobody answered: give it up, so it stops blocking the row.
+      deps.log.warn('heartbeat write never answered; writing again on another connection', {
+        workerId: deps.workerId,
+        waitedMs: Date.now() - inFlightSince,
+      })
+      failing = 'Unanswered'
+      failures += 1
+    }
+    generation += 1
+    const mine = beat(generation).finally(() => {
+      if (inFlight === mine) inFlight = null
     })
+    inFlight = mine
+    inFlightSince = Date.now()
   }
 
   tick()
@@ -133,7 +187,20 @@ export function startHeartbeat(deps: HeartbeatDeps): () => Promise<void> {
     stopping ??= (async () => {
       stopped = true
       clearInterval(timer)
-      await inFlight
+      // Bounded, like a write: a write hung on a dead socket must not hold
+      // the shutdown that would replace it.
+      const pending = inFlight
+      if (pending) {
+        let timeout: NodeJS.Timeout | undefined
+        await Promise.race([
+          pending,
+          new Promise<void>((resolve) => {
+            timeout = setTimeout(resolve, Math.max(0, deadlineMs - (Date.now() - inFlightSince)))
+            timeout.unref()
+          }),
+        ])
+        clearTimeout(timeout)
+      }
     })()
     return stopping
   }

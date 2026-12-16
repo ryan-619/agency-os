@@ -39,6 +39,16 @@ export function ago(seconds: number): string {
  */
 const RETIRED_WORKER_WORDS = 'no worker is configured, so nothing is sending or reading replies'
 
+/**
+ * A mailbox refused the worker's login: the dashboard's words
+ * (`SMTP_LOGIN_REFUSED_WORDS`, `IMAP_LOGIN_REFUSED_WORDS`), restated for the
+ * same reason; `settings-facts.test.ts` holds them equal.
+ */
+export const SMTP_LOGIN_REFUSED_WORDS =
+  'the mail server REFUSED the sending login — approved emails are HELD, not sent, until it is fixed where the worker runs (./tools/run-worker.sh --gmail)'
+export const IMAP_LOGIN_REFUSED_WORDS =
+  'the mailbox REFUSED the reply-reading login — replies are not being read until it is fixed where the worker runs (./tools/run-worker.sh --gmail)'
+
 export interface WorkerLine {
   readonly tone: Tone
   readonly text: string
@@ -73,12 +83,17 @@ export function workerLine(report: HeartbeatReport | null, errorName?: string): 
     }
   }
   switch (report.status) {
-    case 'live':
+    case 'live': {
+      const refused = [
+        report.smtpLogin === 'refused' ? `${SMTP_LOGIN_REFUSED_WORDS[0]!.toUpperCase()}${SMTP_LOGIN_REFUSED_WORDS.slice(1)}.` : null,
+        report.imapLogin === 'refused' ? `${IMAP_LOGIN_REFUSED_WORDS[0]!.toUpperCase()}${IMAP_LOGIN_REFUSED_WORDS.slice(1)}.` : null,
+      ].filter((t): t is string => t !== null)
       return {
-        tone: 'ok',
-        text: `Worker last seen ${age}${report.configured ? '' : ', although this web deployment is not configured to reach it (no AGENT_URL / AGENT_INTERNAL_TOKEN), so chat from here is unavailable'}.`,
+        tone: refused.length > 0 ? 'warn' : 'ok',
+        text: `Worker last seen ${age}${report.configured ? '' : ', although this web deployment is not configured to reach it (no AGENT_URL / AGENT_INTERNAL_TOKEN), so chat from here is unavailable'}.${refused.length > 0 ? ` ${refused.join(' ')}` : ''}`,
         lastSeenAt: report.lastSeenAt,
       }
+    }
     case 'silent':
       return {
         tone: 'warn',
@@ -123,6 +138,12 @@ export interface DeploymentFactInput {
   readonly flags: Deployment
   /** `agentConfigured()` — what the chat route asks before it forwards a turn. */
   readonly agent: boolean
+  /**
+   * `agentMisconfiguredSentence(flags.agentMisconfigured)` when AGENT_URL or
+   * AGENT_INTERNAL_TOKEN holds a value chat cannot use — handed in, because
+   * this module takes no value imports. Undefined otherwise.
+   */
+  readonly agentProblem?: string
   /** `secretsKeyFromEnv() !== null` — a key that decodes; `malformed` is set but refused. */
   readonly secretsKey: 'valid' | 'malformed' | 'unset'
   /** The platform's own `VERCEL_ENV`, or undefined off Vercel. */
@@ -199,9 +220,13 @@ export function deploymentFacts(i: DeploymentFactInput): readonly DeploymentFact
     {
       area: 'Chat',
       on: i.agent,
+      // A value that cannot be used is named, by variable: chat is off
+      // because of what was typed, not because nothing was (review round 15).
       sentence: i.agent
         ? 'The agent runs in the configured worker; chat turns are forwarded to it.'
-        : 'Unavailable here: the agent runs only in the worker, which cannot run on a serverless host.',
+        : i.agentProblem !== undefined
+          ? i.agentProblem
+          : 'Unavailable here: the agent runs only in the worker, which cannot run on a serverless host.',
       vars: ['AGENT_URL', 'AGENT_INTERNAL_TOKEN'],
     },
     {
@@ -294,6 +319,25 @@ export function sendingAnswer(report: HeartbeatReport | null): { tone: Tone; tex
         text: `Nothing is sending now: the worker's last heartbeat was ${report.ageSeconds === null ? 'unknown' : ago(report.ageSeconds)}. On Fly, check that the machine was not scaled to zero.`,
       }
     case 'live':
+      // A refused sending login HOLDS email (2026-10-16): the sender claims
+      // no email row while it is refused, so each stays approved or queued
+      // with no refusal code, no `scheduled_for` and no error, and only the
+      // worker's log says why — the promise below ("carries its reason on the
+      // message") is false of every email then. Round 4's SMS case, for mail.
+      if ((report.outreach === 'send-and-receive' || report.outreach === 'send-only') && report.smtpLogin === 'refused') {
+        return {
+          tone: 'warn',
+          text:
+            'A worker is alive, but the mail server refused its sending login, so approved emails are HELD: each waits ' +
+            'as it is — approved or queued, with no reason on the message — and only the worker’s log says why ' +
+            '(SMTP LOGIN REFUSED), until the login is fixed where the worker runs (./tools/run-worker.sh --gmail).' +
+            (report.sms === 'on'
+              ? ' Approved texts still go through DoveSoft.'
+              : report.sms === 'off'
+                ? ' SMS is off in that worker, so an approved SMS waits with no reason on it as well.'
+                : ''),
+        }
+      }
       if (report.outreach === 'disabled' && report.sms === 'on') {
         return {
           tone: 'ok',

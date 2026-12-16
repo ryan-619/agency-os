@@ -13,7 +13,8 @@
  * arbitrate, and every read tells the caller what is actually true rather than
  * what it hoped.
  */
-import { and, eq, lte, sql } from 'drizzle-orm'
+import { and, eq, lte, notInArray, or, sql, type SQL } from 'drizzle-orm'
+import { DECIDED_ONLY_BY_THE_ASKER_NAMES, decidedOnlyByTheAsker } from '@agency/core'
 import * as schema from './schema.js'
 import type { AgencyDb } from './repository.js'
 
@@ -166,11 +167,29 @@ export async function readApproval(db: AgencyDb, orgId: string, id: string): Pro
   return rows[0] ?? null
 }
 
+/**
+ * Whether `userId` may read and decide an approval row (0030): any member,
+ * for every tool but those `decidedOnlyByTheAsker` names, whose card is the
+ * person's whose chat asked — the chat session's owner, matched in SQL
+ * through `chat_session_id`, in this org. A card whose session is gone
+ * (`SET NULL`) is nobody's to decide, and lapses: the safe direction for a
+ * delete. One fragment, so the queue, the sidebar's count and the decision
+ * cannot disagree about whose a card is.
+ */
+export function approvalIsFor(userId: string): SQL {
+  return or(
+    notInArray(schema.approvals.toolName, [...DECIDED_ONLY_BY_THE_ASKER_NAMES]),
+    sql`EXISTS (SELECT 1 FROM ${schema.chatSessions} s WHERE s.id = ${schema.approvals.chatSessionId} AND s.org_id = ${schema.approvals.orgId} AND s.user_id = ${userId})`,
+  )!
+}
+
 export type DecideOutcome =
   | { readonly ok: true; readonly row: ApprovalRow }
   | { readonly ok: false; readonly reason: 'not_found' }
   /** The decider is not a member of the org that owns the approval. */
   | { readonly ok: false; readonly reason: 'not_permitted' }
+  /** A card only the person whose chat asked may decide (`decidedOnlyByTheAsker`), and this is somebody else. */
+  | { readonly ok: false; readonly reason: 'not_the_asker' }
   | { readonly ok: false; readonly reason: 'expired'; readonly row: ApprovalRow }
   /** Someone else got there first. `row` is THEIR decision, so the loser's
    *  screen can say who decided and when instead of showing an error. */
@@ -190,6 +209,10 @@ export type DecideOutcome =
  * row with `decided_at > expires_at`, so that a stale browser tab surfaces as
  * a clean "this request expired" rather than as a constraint violation and a
  * 500. This is where that surfaces.
+ *
+ * And `approvalIsFor` is in the same predicate (0030): a card only its asker
+ * may decide is matched by nobody else's click, raced or not — the page
+ * hiding it is not access control.
  */
 export async function decideApproval(
   db: AgencyDb,
@@ -216,6 +239,7 @@ export async function decideApproval(
         eq(schema.approvals.status, 'pending'),
         sql`${schema.approvals.expiresAt} > now()`,
         sql`EXISTS (SELECT 1 FROM users u WHERE u.id = ${args.decidedBy} AND u.org_id = ${args.orgId})`,
+        approvalIsFor(args.decidedBy),
       ),
     )
     .returning()
@@ -229,8 +253,11 @@ export async function decideApproval(
   if (!current) return { ok: false, reason: 'not_found' }
   if (current.status !== 'pending') return { ok: false, reason: 'already_decided', row: current }
   if (current.expiresAt.getTime() <= Date.now()) return { ok: false, reason: 'expired', row: current }
-  // Still pending and still live, so the only remaining predicate that can
-  // have failed is the org membership of the decider.
+  // Still pending and still live, so what failed is the org membership of the
+  // decider — or, for a card only its asker decides, that they are not it.
+  // Answered from the tool name alone: a card nobody else may decide is not
+  // somebody else's to learn the owner of either.
+  if (decidedOnlyByTheAsker(current.toolName)) return { ok: false, reason: 'not_the_asker' }
   return { ok: false, reason: 'not_permitted' }
 }
 
@@ -321,13 +348,26 @@ export async function sweepExpiredApprovals(db: AgencyDb, orgId: string): Promis
     .returning()
 }
 
-/** Everything still awaiting a human, newest first. Drives the queue page and
- *  the pending count in the sidebar. */
-export async function pendingApprovals(db: AgencyDb, orgId: string, limit = 100): Promise<ApprovalRow[]> {
+/** Everything still awaiting a human, oldest first. Drives the queue page and
+ *  the pending count in the sidebar. With `viewerId`, only the cards that
+ *  person may read and decide (`approvalIsFor`): a teammate's `delete_memory`
+ *  card, which carries their memory's words, is left out. */
+export async function pendingApprovals(
+  db: AgencyDb,
+  orgId: string,
+  limit = 100,
+  viewerId?: string,
+): Promise<ApprovalRow[]> {
   return db
     .select()
     .from(schema.approvals)
-    .where(and(eq(schema.approvals.orgId, orgId), eq(schema.approvals.status, 'pending')))
+    .where(
+      and(
+        eq(schema.approvals.orgId, orgId),
+        eq(schema.approvals.status, 'pending'),
+        viewerId === undefined ? undefined : approvalIsFor(viewerId),
+      ),
+    )
     .orderBy(schema.approvals.createdAt)
     .limit(limit)
 }
